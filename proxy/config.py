@@ -56,31 +56,35 @@ def _env_int(key: str, default: int) -> int:
 # Paths
 # ---------------------------------------------------------------------------
 _root_dir: Path = Path(__file__).resolve().parent.parent
-DATA_DIR: str = str(_root_dir / "data")
 
-# Runtime files written by the Atlas CLI (``atlas restart --huggingface``)
-RUNTIME_DIR: str = str(_root_dir / "data" / "proxy_data")
-RUNTIME_PROVIDER_FILE: str = str(_root_dir / "data" / "proxy_data" / "runtime_provider.json")
+# Data directory. The npm distribution keeps user data outside the immutable
+# install tree (~/.atlas/data) and passes it in via ATLAS_DATA_DIR; a GitHub
+# install leaves the variable unset and keeps the in-repo data/ directory.
+DATA_DIR: str = _env("ATLAS_DATA_DIR", str(_root_dir / "data"))
+
+# Runtime files written by the Atlas CLI (``atlas restart --nvidia``)
+RUNTIME_DIR: str = str(Path(DATA_DIR) / "proxy_data")
+RUNTIME_PROVIDER_FILE: str = str(Path(DATA_DIR) / "proxy_data" / "runtime_provider.json")
 
 # System prompt override hot-reload target
 SYSTEM_PROMPT_OVERRIDE_FILE: str = _env(
     "SYSTEM_PROMPT_OVERRIDE_FILE",
-    str(_root_dir / "data" / "proxy_data" / "prompt_override.txt"),
+    str(Path(DATA_DIR) / "proxy_data" / "prompt_override.txt"),
 )
 
 # Key file locations (paths verified by tests)
 KEY_FILE: str = _env(
     "ATLAS_OPENROUTER_KEYS_FILE",
-    _env("KEY_FILE", str(_root_dir / "data" / "openrouter_data" / "openroute_keys.txt")),
+    _env("KEY_FILE", str(Path(DATA_DIR) / "openrouter_data" / "openroute_keys.txt")),
 )
 FALLBACK_KEY_FILE: str = _env(
     "FALLBACK_KEY_FILE",
-    str(_root_dir / "data" / "openrouter_data" / "openroute_keys.txt"),
+    str(Path(DATA_DIR) / "openrouter_data" / "openroute_keys.txt"),
 )
-HF_KEY_FILE: str = _env("ATLAS_HF_KEYS_FILE", str(_root_dir / "data" / "huggingface_data" / "hf_keys.txt"))
+HF_KEY_FILE: str = _env("ATLAS_HF_KEYS_FILE", str(Path(DATA_DIR) / "huggingface_data" / "hf_keys.txt"))
 HF_DEAD_KEYS_FILE: str = _env(
     "ATLAS_HF_DEAD_KEYS_FILE",
-    str(_root_dir / "data" / "huggingface_data" / "dead_hf_keys.txt"),
+    str(Path(DATA_DIR) / "huggingface_data" / "dead_hf_keys.txt"),
 )
 
 
@@ -151,10 +155,10 @@ NV_BASE_URL: str = _env(
 )
 NV_KEY_PREFIX: str = "nvapi-"
 NV_KEY_FILE: str = _env(
-    "ATLAS_NV_KEYS_FILE", str(_root_dir / "data" / "nvda_data" / "keys.txt")
+    "ATLAS_NV_KEYS_FILE", str(Path(DATA_DIR) / "nvda_data" / "keys.txt")
 )
 NV_DEAD_KEYS_FILE: str = _env(
-    "ATLAS_NV_DEAD_KEYS_FILE", str(_root_dir / "data" / "nvda_data" / "dead_keys.txt")
+    "ATLAS_NV_DEAD_KEYS_FILE", str(Path(DATA_DIR) / "nvda_data" / "dead_keys.txt")
 )
 NV_DEFAULT_MODEL: str = _env("ATLAS_NV_MODEL", "nvidia/llama-3.3-70b-instruct")
 

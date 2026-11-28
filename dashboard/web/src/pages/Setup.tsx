@@ -53,6 +53,7 @@ export default function Setup({ onDone }: { onDone: () => void }) {
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="12+ chars, mixed"
+            autoFocus
           />
         </div>
         <div className="field">
