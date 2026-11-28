@@ -80,20 +80,27 @@ dashboard/.impeccable/
 # TypeScript incremental build cache
 tsconfig.tsbuildinfo
 
-# --- Public documentation ---
-# Public manuals under docs/ are versioned; keep private plans under .hermes/.
+# --- Local documentation ---
+# Working notes and design docs stay out of the repo.
+docs/
 
-# Scratch audits, feature plans and bug reports written while working: they
-# describe decisions already recorded in the git history, so they go stale
-# rather than becoming documentation.
-audit/
-
-# Agent scratch state (Hermes plans and local working notes) — same rationale
-# as audit/ above: they describe decisions already in the git history.
-.hermes/
+# --- Internal development material (local only, never published) ---
+# Research, plans and rollout notes. Kept on disk; excluded from git and from
+# the npm bundle built by npm/scripts/prebuild.js.
+cli_harness_plan/
+npm/plan/
 
 # Host-specific deploy files — reference this machine's live nginx config,
 # real IPs and cert paths. Tracked templates use SERVER_HOST placeholders.
 dashboard/deploy/nginx-live.conf
 dashboard/deploy/*.disabled
+.bak*
+
+# --- npm distribution layer ---
+# Built by scripts/prebuild.js (prepack) — never commit the generated archive.
+npm/app/
+# Local agent/editor settings
+.claude/
+
+# --- Proxy config (local override) ---
 proxy/config.py
