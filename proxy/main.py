@@ -25,15 +25,20 @@ from .config import (
     LISTEN_HOST,
     LISTEN_PORT,
     LOG_LEVEL,
-    PROVIDER,
     NV_KEY_FILE,
+    PROVIDER,
     SYSTEM_PROMPT_OVERRIDE_FILE,
     get_default_model,
     get_force_default_model,
     get_key_file,
     get_key_prefix,
+    get_provider_config,
+    provider_is_openai_compatible,
     reload_system_prompt_override,
     log,
+    HF_KEY_FILE,
+    HF_DEAD_KEYS_FILE,
+    NV_DEAD_KEYS_FILE,
 )
 from .keypool import KeyPool, load_keys
 from .proxy import ProxyCore
@@ -64,29 +69,13 @@ if sys.platform != "win32":
         pass
 
 
-def _load_provider_keys() -> list[str]:
-    """Load keys from the provider-appropriate file.
-
-    Returns keys from the active provider's key file. OpenRouter uses
-    KEY_FILE, NVIDIA uses NV_KEY_FILE.
-    """
-    if PROVIDER == "nvidia":
+def _load_keys_for_provider(provider: str) -> list[str]:
+    """Load keys for a specific provider."""
+    if provider == "nvidia":
         return load_keys(NV_KEY_FILE)
-    return load_keys(KEY_FILE)
-
-
-# Public alias retained for the test-suite / external callers.
-_load_active_keys = _load_provider_keys
-
-
-def _reload_keys_for_provider() -> list[str]:
-    """Reload keys for the active provider.
-
-    OpenRouter falls back to FALLBACK_KEY_FILE when the primary is empty.
-    """
-    if PROVIDER == "nvidia":
-        return load_keys(NV_KEY_FILE)
-    # OpenRouter: use fallback if primary is empty (existing behaviour)
+    elif provider == "huggingface":
+        return load_keys(HF_KEY_FILE)
+    # OpenRouter (default)
     keys = load_keys(KEY_FILE)
     if not keys:
         keys = load_keys(FALLBACK_KEY_FILE)
@@ -97,6 +86,10 @@ def _reload_keys_for_provider() -> list[str]:
                 len(keys),
             )
     return keys
+
+
+# Public alias retained for the test-suite / external callers.
+_load_active_keys = _load_keys_for_provider
 
 
 @asynccontextmanager
@@ -120,90 +113,74 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning("key-file shuffle failed (non-fatal): %s", e)
 
-    keys = _reload_keys_for_provider()
-
-    if not keys:
-        log.warning(
-            "No keys found yet. Expected file: %s (one %s key per line). "
-            "Proxy will start and auto-load keys as they become available.",
-            get_key_file(),
-            get_key_prefix(),
+    # Create ProxyCore for each provider that has keys
+    proxies: dict[str, ProxyCore] = {}
+    
+    for provider_name in ("openrouter", "huggingface", "nvidia"):
+        keys = _load_keys_for_provider(provider_name)
+        
+        if not keys:
+            log.info("No keys found for provider %s (file: %s). Will auto-load when available.", 
+                     provider_name, get_provider_config(provider_name).key_file)
+            keys = []
+        
+        pool_mode = "partial_sticky" if provider_name != "huggingface" else "full_sticky"
+        log.info("Loaded %d %s keys (mode=%s)", len(keys), provider_name, pool_mode)
+        pool = KeyPool(keys, mode=pool_mode) if keys else KeyPool([], mode=pool_mode)
+        
+        core = ProxyCore(pool, provider=provider_name)
+        await core.start()
+        proxies[provider_name] = core
+        log.info(
+            "Proxy for %s listening on http://%s:%d  (keys=%d, healthy=%d, default_model=%s, force=%s)",
+            provider_name,
+            LISTEN_HOST,
+            LISTEN_PORT,
+            pool.stats()["total"],
+            pool.stats()["healthy"],
+            get_provider_config(provider_name).default_model,
+            get_force_default_model(),  # Note: this uses global, could be per-provider
         )
-        keys = []  # Start with empty pool, will be populated
 
-    pool_mode = "partial_sticky"
-    log.info("Loaded %d %s keys (mode=%s)", len(keys), PROVIDER, pool_mode)
-    pool = KeyPool(keys, mode=pool_mode) if keys else KeyPool([], mode=pool_mode)
-
-    # For OpenRouter, preserve existing fallback behavior
-    if PROVIDER == "openrouter" and not keys:
-        fallback_keys = load_keys(FALLBACK_KEY_FILE)
-        if fallback_keys:
-            log.warning(
-                "Primary keys file missing – using fallback %s (%d keys)",
-                FALLBACK_KEY_FILE,
-                len(fallback_keys),
-            )
-            pool = KeyPool(fallback_keys)
-
-    core = ProxyCore(pool, provider=PROVIDER)
-
-    # Start background key reloader
-    reload_task = asyncio.create_task(_reload_keys_periodically(pool))
-
-    await core.start()
-    routes.proxy = core
-    log.info(
-        "Proxy listening on http://%s:%d  (keys=%d, healthy=%d, "
-        "provider=%s, default_model=%s, force=%s)",
-        LISTEN_HOST,
-        LISTEN_PORT,
-        pool.stats()["total"],
-        pool.stats()["healthy"],
-        PROVIDER,
-        get_default_model(),
-        get_force_default_model(),
-    )
+    # Start background key reloader for all providers
+    reload_tasks = []
+    for provider_name, core in proxies.items():
+        reload_tasks.append(asyncio.create_task(_reload_keys_periodically(core.pool, provider_name)))
+    
+    routes.proxies = proxies
     yield
-    reload_task.cancel()
-    await core.stop()
-    routes.proxy = None
+    
+    for task in reload_tasks:
+        task.cancel()
+    for core in proxies.values():
+        await core.stop()
+    routes.proxies = None
     log.info("Shutdown complete")
 
 
-async def _reload_keys_periodically(pool: KeyPool) -> None:
-    """Periodically reload keys from file and update pool.
+async def _reload_keys_periodically(pool: KeyPool, provider_name: str) -> None:
+    """Periodically reload keys from file and update pool for a specific provider.
 
-    Uses the active provider's key file (see _load_provider_keys).
-    Also hot-reloads system prompt override (shared).
-
+    Uses the provider's key file.
     Change detection is content-based, not mtime-based: we compare the
     parsed key list against the pool's current keys.  This means rapid
     successive writes, preserved mtimes, or partial writes that happen
     to share a timestamp cannot leave the pool stale.
     """
-    last_override_mtime = 0
     last_key_fingerprint: Optional[tuple] = None  # (file_path, tuple_of_keys)
 
     while True:
         try:
             await asyncio.sleep(5)  # Check every 5 seconds
 
-            override_file = Path(SYSTEM_PROMPT_OVERRIDE_FILE)
-            if override_file.exists():
-                omtime = override_file.stat().st_mtime
-                if omtime > last_override_mtime:
-                    last_override_mtime = omtime
-                    reload_system_prompt_override()
-
             # Provider-specific key file
-            key_file_path = get_key_file()
+            key_file_path = get_provider_config(provider_name).key_file
 
             key_file = Path(key_file_path)
             if not key_file.exists():
                 continue
 
-            new_keys = _load_provider_keys()
+            new_keys = _load_keys_for_provider(provider_name)
             fingerprint = (key_file_path, tuple(new_keys))
 
             # Skip if nothing changed (content-based, not mtime)
@@ -227,7 +204,7 @@ async def _reload_keys_periodically(pool: KeyPool) -> None:
         except asyncio.CancelledError:
             break
         except Exception as e:
-            log.error("Error reloading keys: %s", e)
+            log.error("Error reloading keys for %s: %s", provider_name, e)
 
 
 app = FastAPI(
