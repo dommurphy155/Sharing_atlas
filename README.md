@@ -1,72 +1,155 @@
-# Sharing_atlas: Local LLM Proxy and Dashboard
+<div align="center">
 
-Sharing_atlas is a self-hosted, multi-provider proxy with a separate administration dashboard. It lets local clients use provider credentials that **you own and are authorized to use**. It is not a hosted service; you run and secure it on your own machine.
+# Atlas
 
-## Quick start
+### 1 Proxy. All Harness.
 
-### Linux and macOS
+**One connection between your AI coding agents and the models you want to use.**
 
-```sh
+Dark by design. Open source. Yours to run.
+
+</div>
+
+---
+
+## The problem
+
+You have three coding agents installed. Each one wants its own endpoint, its own key, its own configuration file. You have keys for two providers. Every time you switch model, you edit a different file in a different place.
+
+It works. It's just tedious, and it breaks every time something updates.
+
+## What Atlas does
+
+Atlas sits in the middle.
+
+```
+Your agents  →  Atlas  →  Your models
+```
+
+Point your agents at Atlas once. Then manage every provider, key and model from one place.
+
+Switch from a free model to a paid one without touching a config file. Add a key without restarting anything. See what's running, right now, in a browser tab.
+
+## Why use it
+
+**One setup, every agent.** Configure Claude Code, Codex or Hermes once. Atlas handles the rest.
+
+**One place for your providers.** OpenRouter and NVIDIA, side by side. Switch between them in a click.
+
+**Keys, managed.** Add keys in bulk, see which are healthy, and let Atlas rotate around the ones that are rate-limited or out of credit.
+
+**Freedom to choose your model.** You pick the model. Atlas routes to it. No lock-in, no prescribed default.
+
+**Less configuration.** One base URL, one dummy key, done.
+
+**Open source.** MIT licensed. Read it, fork it, change it, run it yourself.
+
+## Supported agents
+
+| Agent           | What Atlas does                                                                |
+| --------------- | ------------------------------------------------------------------------------ |
+| **Claude Code** | Points it at Atlas. Your settings, permissions and preferences stay untouched. |
+| **Codex**       | Adds Atlas as a model provider. Your existing config is preserved.             |
+| **Hermes**      | Routes it through Atlas. Everything else stays as it was.                      |
+
+Every change is backed up first and can be rolled back.
+
+## Supported providers
+
+| Provider       | What you get                        |
+| -------------- | ----------------------------------- |
+| **OpenRouter** | 400+ models, including a free tier. |
+| **NVIDIA**     | NIM inference endpoints.            |
+
+More providers are on the way.
+
+## How it works
+
+1. **Install Atlas.** One command.
+2. **Add your key.** Atlas asks for it during setup.
+3. **Connect your agent.** Pick from a menu. Atlas edits the right file for you.
+4. **Done.** Your agent is now running through Atlas.
+
+That's the whole thing.
+
+## Install
+
+**npm (macOS, Linux, Windows)**
+
+```bash
+npm install -g atlas-proxy
+atlas install
+```
+
+**From source**
+
+```bash
+git clone https://github.com/dommurphy155/atlas.git
+cd atlas
 ./install.sh
-./start-atlas.sh --check
-./start-atlas.sh
 ```
 
-### Windows PowerShell
+You'll need Node 18+ and Python 3.10+.
 
-```powershell
-.\install.ps1
-.\start-atlas.ps1 --check
-.\start-atlas.ps1
+The setup wizard walks you through keys, starts Atlas, and offers to connect your agent. It takes about a minute.
+
+## The dashboard
+
+Optional, local, and rather good.
+
+```bash
+atlas dashboard start
 ```
 
-The installer prepares the Python environment and runs the setup wizard. Enter provider keys only in its local prompt. The launcher checks configuration, starts the proxy and dashboard for the current session, and opens the dashboard. Keep its terminal open; press **Ctrl+C** to stop only the processes the launcher started.
+Then open **http://localhost:8080**.
 
-If `--check` reports that `LISTEN_HOST` or `DASHBOARD_HOST` is not loopback, set both to `127.0.0.1` in the project `.env` before using the local launcher. The proxy API has no general-purpose user login; do not expose it to an untrusted network.
+Nine views: Overview, Keypool, Models & Routing, Live Requests, Analytics, Logs, Configuration, System, Security.
 
-## First dashboard setup
+Live requests stream as they happen. The key pool shows health at a glance. Model switching is one click. It runs on your machine, bound to localhost, behind a password.
 
-The dashboard defaults to `http://127.0.0.1:8080`. On a fresh dashboard database:
+## Common commands
 
-1. Run `./atlas/bin/atlas dashboard setup-token` in a local terminal.
-2. Enter the one-time token in the dashboard setup page.
-3. Choose and confirm an administrator password.
-
-The token is single-use and expires after 15 minutes. Keep it private; do not paste it into chat, documentation, shell history, or a ticket.
-
-## Useful launcher options
-
-```sh
-./start-atlas.sh --check     # validate setup without starting services
-./start-atlas.sh --no-open   # start services without opening a browser
+```bash
+atlas status       # is it running?
+atlas logs         # tail the log
+atlas switch       # pick a model
+atlas doctor       # diagnose a problem
+atlas setup claude # connect an agent
+atlas update       # update in place
 ```
 
-PowerShell accepts the same options, for example `./start-atlas.ps1 --check`.
+`atlas --help` lists everything.
 
-The launcher is for the current session only. It does not install dependencies, register a boot-time service, rewrite `.env`, overwrite provider key files, or delete runtime data. For persistent service management, use the `atlas` CLI and review the [operations guide](docs/OPERATIONS.md).
+## What makes Atlas different
 
-## Documentation
+Most proxies make you configure them. Atlas configures your agents for you — with backups, and a rollback if it fails.
 
-- [Documentation index](docs/INDEX.md)
-- [Installation and first run](docs/INSTALLATION.md)
-- [Configuration reference](docs/CONFIGURATION.md)
-- [CLI reference](docs/CLI_REFERENCE.md)
-- [Dashboard guide](docs/DASHBOARD_GUIDE.md)
-- [Operations and monitoring](docs/OPERATIONS.md)
-- [Security guide](docs/SECURITY.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Troubleshooting](docs/TROUBLESHOOTING.md)
-- [Development guide](docs/DEVELOPMENT.md)
-- [Operator diagnostics](docs/OPERATOR_DIAGNOSTICS.md)
+Most proxies give you one provider. Atlas gives you a menu.
 
-## Safety essentials
+Most proxies are a config file. Atlas has a dashboard you'll actually want to leave open.
 
-- Keep the proxy and dashboard on loopback unless you have deliberately configured and reviewed an authenticated network deployment.
-- Never commit provider keys, dashboard passwords, setup tokens, or the local `.env` file.
-- Provider key files are sensitive; the project writes key files with restrictive permissions. Back them up and share them only through a secure method.
-- Request analytics may contain client IP addresses and usage metadata. The separate request inspector can retain request bodies; review its retention settings before enabling or using replay features.
-- Use provider accounts and credentials in accordance with their terms and limits.
+## Good to know
 
-## Project state
+- **Runs locally.** Atlas listens on `127.0.0.1`. Nothing leaves your machine except the requests you make.
+- **Your keys stay yours.** Stored on your machine, never sent anywhere, masked in the UI.
+- **You bring the keys.** Atlas doesn't include API credits. You'll need a key from [OpenRouter](https://openrouter.ai/keys) or NVIDIA.
+- **Free models are rate-limited.** A single free key will hit limits quickly. Atlas rotates across a pool, so add several if you plan to lean on the free tier.
+- **macOS, Linux and Windows.** Linux and macOS are the most tested.
 
-See [`CHANGELOG.md`](CHANGELOG.md) for release notes. The proxy and dashboard are separate processes; `/health` on the proxy and `/api/health` on the dashboard are health probes, not proof that a provider key can successfully complete an inference request.
+## Support
+
+- **Issues:** [GitHub Issues](https://github.com/dommurphy155/atlas/issues)
+- **Source:** [github.com/dommurphy155/atlas](https://github.com/dommurphy155/atlas)
+- **Security:** open a private issue, or email `dommurphy155@outlook.com`
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+---
+
+<div align="center">
+
+**Atlas** — 1 Proxy. All Harness.
+
+</div>
