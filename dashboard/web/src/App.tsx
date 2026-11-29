@@ -6,6 +6,7 @@ import Overview from "./pages/Overview";
 import Keypool from "./pages/Keypool";
 import Models from "./pages/Models";
 import Live from "./pages/Live";
+import Inspector from "./pages/Inspector";
 import Analytics from "./pages/Analytics";
 import Config from "./pages/Config";
 import System from "./pages/System";
@@ -68,6 +69,7 @@ export default function App() {
             {page === "keypool" && <Keypool />}
             {page === "models" && <Models />}
             {page === "live" && <Live />}
+            {page === "inspector" && <Inspector />}
             {page === "analytics" && <Analytics />}
             {page === "config" && <Config />}
             {page === "system" && <System />}

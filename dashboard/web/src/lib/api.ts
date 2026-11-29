@@ -147,6 +147,31 @@ export const api = {
       `/logs?level=${encodeURIComponent(level)}&q=${encodeURIComponent(q)}&limit=${limit}`,
     ),
 
+  // Request inspector (Feature #10)
+  inspector: (f: {
+    provider?: string;
+    status?: number;
+    harness?: string;
+    namespace?: string;
+    model?: string;
+    endpoint?: string;
+    limit?: number;
+    offset?: number;
+  } = {}) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(f))
+      if (v !== undefined && v !== "" && v !== null) p.set(k, String(v));
+    const qs = p.toString();
+    return req<any>(`/inspector/requests${qs ? `?${qs}` : ""}`);
+  },
+  inspectorStats: () => req<any>("/inspector/stats"),
+  inspectorDetail: (id: string) => req<any>(`/inspector/requests/${encodeURIComponent(id)}`),
+  inspectorClear: (password: string) =>
+    req<any>("/inspector/requests", {
+      method: "DELETE",
+      body: JSON.stringify({ password }),
+    }),
+
   analytics: () => req<any>("/analytics"),
   series: (hours = 6) => req<any>(`/analytics/series?hours=${hours}`),
 
