@@ -42,7 +42,7 @@ from .config import (
     NV_MODEL,
 )
 from .circuit import get_circuit_registry
-from .keypool import KeyPool, load_keys
+from .keypool import KeyPool, load_keys, KeyState
 from .utils import dumps, is_openai_done_frame, loads
 from . import prettylog as pl
 
@@ -418,6 +418,7 @@ class ProxyCore:
         extra_headers: Optional[Dict[str, str]] = None,
         stream: bool = False,
         request_id: str = "",
+        affinity_id: str | None = None,
     ) -> Response | StreamingResponse:
         assert self.client is not None
         last_error: Optional[Exception] = None
@@ -443,8 +444,23 @@ class ProxyCore:
                 headers={"x-request-id": request_id},
             )
 
+        # Key affinity: try to get key for affinity_id before entering retry loop
+        key_idx = None
+        if affinity_id:
+            affinity_result = await self.pool.get_key_for_affinity(affinity_id)
+            if affinity_result:
+                key, key_idx, is_healthy = affinity_result
+                log.debug("req=%s key affinity matched: key_idx=%d", request_id, key_idx)
+            else:
+                log.debug("req=%s no key affinity match, using normal selection", request_id)
+
         for attempt in range(MAX_RETRIES + 1):
-            key, key_idx, is_healthy = self.pool.next_key()
+            if key_idx is not None:
+                # Use the affinity-mapped key
+                key = self.pool._keys[key_idx].key
+                is_healthy = self.pool._keys[key_idx].state == KeyState.HEALTHY
+            else:
+                key, key_idx, is_healthy = self.pool.next_key()
             # Fast-fail when all keys are cooling/suspended — no point burning
             # MAX_RETRIES attempts against keys that will almost certainly fail.
             if not is_healthy and attempt == 0:

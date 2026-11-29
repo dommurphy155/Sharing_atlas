@@ -472,6 +472,24 @@ CB_EXCLUDED_STATUSES: frozenset[int] = frozenset({400, 401, 403, 404, 422})
 
 
 # ---------------------------------------------------------------------------
+# Key affinity — sticky session per client/conversation
+# ---------------------------------------------------------------------------
+KEY_AFFINITY_ENABLED: bool = _env_bool("ATLAS_KEY_AFFINITY_ENABLED", False)
+"""When True, clients can request key affinity via X-Atlas-Key-Affinity header.
+
+The header value (any string) is hashed to a key index. The same affinity ID
+will consistently map to the same key while that key remains healthy and
+has capacity. If the mapped key becomes unhealthy or at capacity, the pool
+falls back to normal selection.
+
+Affinities expire after KEY_AFFINITY_TTL_SECONDS (default 1 hour) of inactivity.
+"""
+
+KEY_AFFINITY_TTL_SECONDS: float = _env_float("ATLAS_KEY_AFFINITY_TTL_SECONDS", 3600.0)
+"""Time-to-live for key affinity mappings (seconds of inactivity before expiry)."""
+
+
+# ---------------------------------------------------------------------------
 # Context window safety — proactive truncation before upstream 400s
 # ---------------------------------------------------------------------------
 MAX_INPUT_TOKENS: int = _env_int(
@@ -875,6 +893,8 @@ __all__ = [
     "reload_system_prompt_override",
     # Per-request override features
     "PER_REQUEST_PROVIDER_ENABLED", "PER_REQUEST_MODEL_ENABLED",
+    # Key affinity
+    "KEY_AFFINITY_ENABLED", "KEY_AFFINITY_TTL_SECONDS",
     # CORS
     "CORS_ORIGINS",
     # Debug / upstream

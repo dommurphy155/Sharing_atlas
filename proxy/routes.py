@@ -25,6 +25,7 @@ from .config import (
     provider_is_openai_compatible,
     PER_REQUEST_PROVIDER_ENABLED,
     PER_REQUEST_MODEL_ENABLED,
+    KEY_AFFINITY_ENABLED,
     get_provider_config,
 )
 from .circuit import get_circuit_registry
@@ -110,6 +111,18 @@ def _resolve_per_request_provider_model(request: Request) -> tuple[str | None, s
                 model = hdr_model
 
     return provider, model
+
+
+def _resolve_key_affinity(request: Request) -> str | None:
+    """Extract key affinity ID from header if enabled.
+
+    Returns the affinity ID string if provided and feature is enabled, else None.
+    """
+    if KEY_AFFINITY_ENABLED:
+        hdr_affinity = request.headers.get("x-atlas-key-affinity")
+        if hdr_affinity:
+            return hdr_affinity.strip()
+    return None
 
 
 def _get_provider_urls(provider: str) -> tuple[str, str]:
@@ -463,6 +476,42 @@ async def health_circuit() -> Dict[str, Any]:
     }
 
 
+def _affinity_stats_for(core: ProxyCore) -> Dict[str, Any]:
+    """Return key-affinity stats for a provider's pool, if enabled."""
+    pool = core.pool
+    if not getattr(pool, "_KEY_AFFINITY_ENABLED", False):
+        return {"enabled": False}
+    affinity_map = getattr(pool, "_affinity_map", {})
+    now = time.monotonic()
+    from .config import KEY_AFFINITY_TTL_SECONDS
+    active = {
+        aid: idx for aid, (idx, ts) in affinity_map.items()
+        if now - ts <= KEY_AFFINITY_TTL_SECONDS
+    }
+    return {
+        "enabled": True,
+        "ttl_seconds": KEY_AFFINITY_TTL_SECONDS,
+        "active_affinities": len(active),
+        "expired_affinities": len(affinity_map) - len(active),
+        "total_tracked": len(affinity_map),
+    }
+
+
+@router.get("/health/affinity")
+async def health_affinity() -> Dict[str, Any]:
+    """Key affinity statistics for all providers."""
+    return {
+        "status": "ok",
+        "affinity_stats": {
+            name: {
+                "provider": p.provider,
+                "pool": _affinity_stats_for(p),
+            }
+            for name, p in proxies.items()
+        },
+    }
+
+
 
 
 @router.get("/v1/models")
@@ -771,6 +820,9 @@ async def responses_api(request: Request) -> Response:
         chat_url = get_chat_url()
         default_model = get_default_model()
 
+    # Key affinity
+    affinity_id = _resolve_key_affinity(request)
+
     _harness = detect_harness(dict(request.headers))
     body = prepare_chat_body(body, harness=_harness)
     stream = bool(body.get("stream", False))
@@ -787,6 +839,7 @@ async def responses_api(request: Request) -> Response:
         extra_headers=_openrouter_attribution_headers(request, body.get("model", "")),
         stream=stream,
         request_id=rid,
+        affinity_id=affinity_id,
     )
 
     if not stream or not hasattr(resp, "body_iterator"):
@@ -1122,6 +1175,9 @@ async def chat_completions(request: Request) -> Response:
         chat_url = get_chat_url()
         default_model = get_default_model()
 
+    # Key affinity
+    affinity_id = _resolve_key_affinity(request)
+
     # Keep a deep copy for the self-healing retry path below
     _original_body = loads(dumps(body))
     _harness = detect_harness(dict(request.headers))
@@ -1141,6 +1197,7 @@ async def chat_completions(request: Request) -> Response:
         extra_headers=_openrouter_attribution_headers(request, body.get("model", "")),
         stream=stream,
         request_id=rid,
+        affinity_id=affinity_id,
     )
 
     # Self-healing retry: some providers alias reasoning/reasoning_content

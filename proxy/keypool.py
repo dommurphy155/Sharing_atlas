@@ -18,6 +18,8 @@ from .config import (
     RETRY_STATUSES,
     STICKY_MAX_USES,
     SUSPEND_SECONDS,
+    KEY_AFFINITY_ENABLED,
+    KEY_AFFINITY_TTL_SECONDS,
     get_logger,
 )
 
@@ -63,6 +65,8 @@ class KeyPool:
         self.mode: str = mode
         self._sticky_idx: Optional[int] = None
         self._retired: set[int] = set()
+        self._affinity_map: dict[str, tuple[int, float]] = {}  # affinity_id -> (key_index, last_used)
+        self._KEY_AFFINITY_ENABLED = KEY_AFFINITY_ENABLED
         if not keys:
             log.info("KeyPool initialized with 0 keys (will auto-load)")
             self._keys: List[KeyInfo] = []
@@ -425,6 +429,186 @@ class KeyPool:
                 }
             )
         return out
+
+    # --- Key Affinity Methods ---
+    
+    def _get_affinity_key(self, affinity_id: str) -> int:
+        """Hash affinity_id to a stable key index."""
+        return (hash(affinity_id) & 0x7fffffff) % self._n
+
+    def _cleanup_expired_affinities(self, now: float) -> None:
+        """Remove affinity mappings older than TTL."""
+        if not self._affinity_map:
+            return
+        expired = [
+            aid for aid, (_, last_used) in self._affinity_map.items()
+            if now - last_used > KEY_AFFINITY_TTL_SECONDS
+        ]
+        for aid in expired:
+            del self._affinity_map[aid]
+
+    async def get_key_for_affinity(self, affinity_id: str) -> Tuple[str, int, bool] | None:
+        """Get the key for a specific affinity ID.
+
+        Returns (key, index, is_healthy) if affinity exists and mapped key is healthy,
+        else None (caller should fall back to normal next_key()).
+        """
+        if not KEY_AFFINITY_ENABLED or self._n == 0:
+            return None
+        
+        async with self._lock:
+            now = time.monotonic()
+            self._cleanup_expired_affinities(now)
+            
+            if affinity_id in self._affinity_map:
+                key_idx, _ = self._affinity_map[affinity_id]
+                # Update last used timestamp
+                self._affinity_map[affinity_id] = (key_idx, now)
+                
+                if 0 <= key_idx < self._n:
+                    info = self._keys[key_idx]
+                    # Check if key is still healthy and not retired
+                    if info.state == KeyState.HEALTHY and key_idx not in self._retired:
+                        return info.key, info.index, True
+            
+            # No valid affinity mapping or mapped key is unhealthy
+            # Create new affinity mapping
+            mapped_idx = self._get_affinity_key(affinity_id)
+            # Ensure the mapped key is healthy and not retired
+            if (self._keys[mapped_idx].state == KeyState.HEALTHY 
+                and mapped_idx not in self._retired):
+                self._affinity_map[affinity_id] = (mapped_idx, now)
+                info = self._keys[mapped_idx]
+                return info.key, info.index, True
+            
+            # Mapped key is unhealthy/retired - find a healthy key
+            for i in range(self._n):
+                if self._keys[i].state == KeyState.HEALTHY and i not in self._retired:
+                    self._affinity_map[affinity_id] = (i, now)
+                    info = self._keys[i]
+                    return info.key, info.index, True
+            
+            return None
+
+    def next_key(self, affinity_id: str | None = None) -> Tuple[str, int, bool]:
+        """Return the next key for a request.
+
+        If affinity_id is provided and KEY_AFFINITY_ENABLED, tries to get the
+        mapped key for that affinity. Falls back to normal selection if unavailable.
+        """
+        # Try affinity-based selection first
+        if affinity_id and KEY_AFFINITY_ENABLED:
+            # This is a sync method, so we can't call the async get_key_for_affinity directly.
+            # The caller (ProxyCore.forward) should call get_key_for_affinity first.
+            # We just do normal selection here.
+            pass
+
+        if self._n == 0:
+            raise ValueError("No keys available in pool")
+
+        # --- Full-sticky mode ---
+        # Always return the current sticky key unless it has been retired.
+        # If the sticky key is retired or doesn't exist, pick the first
+        # non-retired key and make it sticky.
+        if self.mode == "full_sticky":
+            now = time.monotonic()
+            # Auto-recover cooling/suspended keys whose timers expired
+            for info in self._keys:
+                if (
+                    info.state in (KeyState.COOLING, KeyState.SUSPENDED)
+                    and info.cooldown_until <= now
+                ):
+                    info.state = KeyState.HEALTHY
+                    info.consecutive_errors = 0
+
+            if self._sticky_idx is not None:
+                sticky_info = self._keys[self._sticky_idx]
+                if (
+                    self._sticky_idx not in self._retired
+                    and sticky_info.state == KeyState.HEALTHY
+                ):
+                    return sticky_info.key, self._sticky_idx, True
+
+            # Sticky key is retired/dead/nonexistent — pick next non-retired key
+            for i in range(self._n):
+                if i not in self._retired and self._keys[i].state == KeyState.HEALTHY:
+                    self._sticky_idx = i
+                    return self._keys[i].key, i, True
+
+            # All keys retired or unhealthy — return next non-retired (may be unhealthy)
+            for i in range(self._n):
+                if i not in self._retired:
+                    self._sticky_idx = i
+                    return self._keys[i].key, i, (self._keys[i].state == KeyState.HEALTHY)
+
+            raise ValueError("All keys retired in full_sticky pool")
+
+        # --- Partial-sticky / round-robin mode (OpenRouter — existing logic) ---
+        now = time.monotonic()
+        start = self._idx
+
+        # --- Auto-recover cooling/suspended keys whose timers expired ---
+        for info in self._keys:
+            if (
+                info.state in (KeyState.COOLING, KeyState.SUSPENDED)
+                and info.cooldown_until <= now
+            ):
+                info.state = KeyState.HEALTHY
+                info.consecutive_errors = 0
+
+        # --- Phase 1: stickiness check ---
+        # If we have a sticky key, try to keep using it while it's healthy
+        # and below the concurrency cap.
+        if self._sticky_idx is not None:
+            sticky_info = self._keys[self._sticky_idx]
+            if (
+                sticky_info.state == KeyState.HEALTHY
+                and sticky_info.in_flight < MAX_CONCURRENT_PER_KEY
+                and sticky_info.sticky_uses < STICKY_MAX_USES
+            ):
+                return sticky_info.key, self._sticky_idx, True
+            # Sticky key is unhealthy, at capacity, or worn out its welcome —
+            # fall through to rotation (a little push to the next key).
+
+        # --- Phase 2: round-robin rotation ---
+        # Walk the ring starting from _idx, preferring healthy keys with capacity.
+        # If none have capacity, prefer healthy keys regardless of capacity.
+        # If none healthy, fall back to the plain round-robin next key.
+        best_i: int | None = None
+        best_inflight = 10**9
+        capacity_found = False
+
+        for _ in range(self._n):
+            i = self._idx % self._n
+            self._idx = i + 1
+            info = self._keys[i]
+
+            if info.state == KeyState.HEALTHY:
+                if info.in_flight < MAX_CONCURRENT_PER_KEY:
+                    # Has capacity — prefer this over at-capacity keys
+                    capacity_found = True
+                    if info.in_flight < best_inflight:
+                        best_inflight = info.in_flight
+                        best_i = i
+                        if best_inflight == 0:
+                            break  # perfect candidate
+                elif not capacity_found and info.in_flight < best_inflight:
+                    # At capacity but no capacity-bearing key found yet — fallback
+                    best_inflight = info.in_flight
+                    best_i = i
+
+        if best_i is not None:
+            self._sticky_idx = best_i
+            self._keys[best_i].sticky_uses = 0  # fresh lease on the new sticky key
+            return self._keys[best_i].key, self._keys[best_i].index, True
+
+        # --- Phase 3: fallback — all keys cooling/suspended ---
+        i = start % self._n
+        self._idx = i + 1
+        if self._sticky_idx != i:
+            self._keys[i].sticky_uses = 0
+        self._sticky_idx = i
+        return self._keys[i].key, self._keys[i].index, False
 
 
 _KEY_PREFIXES = ("sk-", "sk-ant-", "sk-proj-", "sk-openai-", NV_KEY_PREFIX)
