@@ -30,6 +30,7 @@ from .config import (
 )
 from .circuit import get_circuit_registry
 from .metrics import registry as metrics_registry, record_request, sync_pool_metrics, sync_circuit_metrics
+from .harness_routing import reload as reload_harness_routing, get_route as get_harness_route
 from .proxy import ProxyCore
 from .translation import (
     prepare_chat_body,
@@ -124,6 +125,26 @@ def _resolve_key_affinity(request: Request) -> str | None:
         if hdr_affinity:
             return hdr_affinity.strip()
     return None
+
+
+def _apply_harness_route(body: Dict[str, Any], harness: Any) -> None:
+    """Apply per-harness routing settings to the request body in-place.
+
+    Reads data/proxy_data/harness_config.json (hot-reloaded by the main loop).
+    Only fields present in the entry are applied; everything else is untouched,
+    so harnesses absent from the config behave exactly as before.
+    """
+    try:
+        route = get_harness_route(getattr(harness, "name", "generic"))
+    except Exception:
+        return
+    if route is None:
+        return
+    if route.model and "model" in body:
+        body["model"] = route.model
+    if route.reasoning_mode:
+        from .translation import _cache_reasoning_mode
+        _cache_reasoning_mode(body.get("model", "") or "default", route.reasoning_mode)
 
 
 def _get_provider_urls(provider: str) -> tuple[str, str]:
@@ -842,6 +863,7 @@ async def responses_api(request: Request) -> Response:
     affinity_id = _resolve_key_affinity(request)
 
     _harness = detect_harness(dict(request.headers))
+    _apply_harness_route(body, _harness)
     body = prepare_chat_body(body, harness=_harness)
     stream = bool(body.get("stream", False))
     payload = dumps(body)
@@ -1199,6 +1221,7 @@ async def chat_completions(request: Request) -> Response:
     # Keep a deep copy for the self-healing retry path below
     _original_body = loads(dumps(body))
     _harness = detect_harness(dict(request.headers))
+    _apply_harness_route(body, _harness)
     body = prepare_chat_body(body, harness=_harness)
     stream = bool(body.get("stream", False))
     payload = dumps(body)
@@ -1301,6 +1324,7 @@ async def messages(request: Request) -> Response:
     # Keep a deep copy for the self-healing retry path below
     _original_body = loads(dumps(body))
     _harness = detect_harness(dict(request.headers))
+    _apply_harness_route(body, _harness)
     body = prepare_messages_body(body, harness=_harness) if not is_openai_compat else prepare_chat_body(body, harness=_harness)
     _is_messages_endpoint = not is_openai_compat
     stream = bool(body.get("stream", False))

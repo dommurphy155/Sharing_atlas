@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import routes
+from .harness_routing import reload as _reload_harness_routing
 from .config import (
     CORS_ORIGINS,
     FALLBACK_KEY_FILE,
@@ -146,10 +147,12 @@ async def lifespan(app: FastAPI):
     reload_tasks = []
     for provider_name, core in proxies.items():
         reload_tasks.append(asyncio.create_task(_reload_keys_periodically(core.pool, provider_name)))
-    
+    # Harness routing config hot-reload (data/proxy_data/harness_config.json)
+    reload_tasks.append(asyncio.create_task(_reload_harness_routing_periodically()))
+
     routes.proxies = proxies
     yield
-    
+
     for task in reload_tasks:
         task.cancel()
     for core in proxies.values():
@@ -205,6 +208,18 @@ async def _reload_keys_periodically(pool: KeyPool, provider_name: str) -> None:
             break
         except Exception as e:
             log.error("Error reloading keys for %s: %s", provider_name, e)
+
+
+async def _reload_harness_routing_periodically() -> None:
+    """Hot-reload data/proxy_data/harness_config.json every 10 seconds."""
+    while True:
+        try:
+            await asyncio.sleep(10)
+            _reload_harness_routing()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.error("Error reloading harness routing: %s", e)
 
 
 app = FastAPI(
