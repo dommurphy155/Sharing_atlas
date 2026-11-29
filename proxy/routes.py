@@ -32,6 +32,7 @@ from .circuit import get_circuit_registry
 from .metrics import registry as metrics_registry, record_request, sync_pool_metrics, sync_circuit_metrics
 from .harness_routing import reload as reload_harness_routing, get_route as get_harness_route
 from .transforms import reload as reload_transforms, resolve_selections as _resolve_transforms, apply_pipeline as _apply_transforms
+from .namespaces import registry as _namespaces
 from .proxy import ProxyCore
 from .translation import (
     prepare_chat_body,
@@ -170,6 +171,35 @@ def _run_request_transforms(request: Request, body: Dict[str, Any], harness: Any
     except Exception as e:
         log.warning("req=%s transform pipeline failed: %s", rid, e)
         return body
+
+
+def _resolve_namespace(request: Request) -> tuple[Any, Any]:
+    """Feature #7: resolve the tenant namespace from X-Atlas-Namespace.
+
+    Returns (error_payload, namespace). When the header is absent,
+    (None, None) means "use the global provider pool" (backward compatible).
+    A non-None first element is a JSON-serialisable error body the caller
+    must return as 4xx; a non-None second element is the resolved namespace.
+    """
+    name = request.headers.get("x-atlas-namespace")
+    if not name:
+        return None, None
+    name = name.strip()
+    if not name:
+        return None, None
+    ns = _namespaces.get(name)
+    if ns is None:
+        known = ", ".join(_namespaces.names()) or "(none configured)"
+        return (
+            {
+                "error": {
+                    "message": f"Unknown namespace '{name}'. Available: {known}",
+                    "type": "invalid_request_error",
+                }
+            },
+            None,
+        )
+    return None, ns
 
 
 def _get_provider_urls(provider: str) -> tuple[str, str]:
@@ -581,6 +611,22 @@ async def health_transforms() -> Dict[str, Any]:
     }
 
 
+@router.get("/health/namespaces")
+async def health_namespaces(request: Request) -> Response:
+    """Multi-tenant namespace statistics (Feature #7). No secret material."""
+    qs = request.query_params.get("namespace")
+    stats = _namespaces.get_all_stats()
+    if qs:
+        if qs not in stats:
+            known = ", ".join(_namespaces.names()) or "(none configured)"
+            return JSONResponse(
+                {"error": {"message": f"Unknown namespace '{qs}'. Available: {known}", "type": "invalid_request_error"}},
+                status_code=404,
+            )
+        stats = {qs: stats[qs]}
+    return JSONResponse({"status": "ok", "namespaces": stats})
+
+
 @router.get("/health/cache")
 async def health_cache() -> Dict[str, Any]:
     """Streaming response cache statistics (Feature #8)."""
@@ -918,6 +964,24 @@ async def responses_api(request: Request) -> Response:
             )
         chat_url = get_chat_url()
         default_model = get_default_model()
+
+    # Feature #7: tenant namespace (isolated pool + rate limit).
+    ns_err, ns = _resolve_namespace(request)
+    if ns_err is not None:
+        return JSONResponse(ns_err, status_code=400, headers={"x-request-id": rid})
+    if ns is not None:
+        allowed, reason = ns.check_rate_limit()
+        if not allowed:
+            return JSONResponse(
+                {"error": {"message": reason, "type": "rate_limit_error", "code": 429}},
+                status_code=429,
+                headers={"x-request-id": rid, "retry-after": "60"},
+            )
+        ns_core = ns.core or proxies.get(ns.provider)
+        if ns_core is not None:
+            core = ns_core
+        ns_chat, ns_messages = _get_provider_urls(ns.provider)
+        chat_url = ns_chat
 
     # Key affinity
     affinity_id = _resolve_key_affinity(request)
@@ -1279,6 +1343,24 @@ async def chat_completions(request: Request) -> Response:
         chat_url = get_chat_url()
         default_model = get_default_model()
 
+    # Feature #7: tenant namespace (isolated pool + rate limit).
+    ns_err, ns = _resolve_namespace(request)
+    if ns_err is not None:
+        return JSONResponse(ns_err, status_code=400, headers={"x-request-id": rid})
+    if ns is not None:
+        allowed, reason = ns.check_rate_limit()
+        if not allowed:
+            return JSONResponse(
+                {"error": {"message": reason, "type": "rate_limit_error", "code": 429}},
+                status_code=429,
+                headers={"x-request-id": rid, "retry-after": "60"},
+            )
+        ns_core = ns.core or proxies.get(ns.provider)
+        if ns_core is not None:
+            core = ns_core
+        ns_chat, _ns_messages = _get_provider_urls(ns.provider)
+        chat_url = ns_chat
+
     # Key affinity
     affinity_id = _resolve_key_affinity(request)
 
@@ -1387,6 +1469,24 @@ async def messages(request: Request) -> Response:
         messages_url = get_messages_url()
         default_model = get_default_model()
         is_openai_compat = provider_is_openai_compatible()
+
+    # Feature #7: tenant namespace (isolated pool + rate limit).
+    ns_err, ns = _resolve_namespace(request)
+    if ns_err is not None:
+        return JSONResponse(ns_err, status_code=400, headers={"x-request-id": rid})
+    if ns is not None:
+        allowed, reason = ns.check_rate_limit()
+        if not allowed:
+            return JSONResponse(
+                {"error": {"message": reason, "type": "rate_limit_error", "code": 429}},
+                status_code=429,
+                headers={"x-request-id": rid, "retry-after": "60"},
+            )
+        ns_core = ns.core or proxies.get(ns.provider)
+        if ns_core is not None:
+            core = ns_core
+        chat_url, messages_url = _get_provider_urls(ns.provider)
+        is_openai_compat = provider_is_openai_compatible(ns.provider)
 
     # Keep a deep copy for the self-healing retry path below
     _original_body = loads(dumps(body))

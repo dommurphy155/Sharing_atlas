@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import routes
 from .harness_routing import reload as _reload_harness_routing
 from .transforms import reload as _reload_transforms
+from .namespaces import reload_namespaces as _reload_namespaces, registry as _ns_registry
 from .config import (
     CORS_ORIGINS,
     FALLBACK_KEY_FILE,
@@ -153,6 +154,28 @@ async def lifespan(app: FastAPI):
     reload_tasks.append(asyncio.create_task(_reload_harness_routing_periodically()))
     # Transform pipeline hot-reload (data/transforms/pipeline.json + *.py)
     reload_tasks.append(asyncio.create_task(_reload_transforms_periodically()))
+    # Namespace config hot-reload (data/proxy_data/namespaces.json)
+    reload_tasks.append(asyncio.create_task(_reload_namespaces_periodically()))
+
+    # Feature #7: multi-tenant namespaces (isolated pools + rate limits).
+    # Wired before the probers so a namespace's core can be referenced there.
+    await _reload_namespaces()
+    for ns_name, ns in _ns_registry.namespaces.items():
+        provider_core = proxies.get(ns.provider)
+        if provider_core is None:
+            log.warning("Namespace '%s' references unloaded provider '%s'", ns_name, ns.provider)
+            continue
+        if provider_core.client is None:
+            log.warning("Namespace '%s' skipped — provider '%s' client not started", ns_name, ns.provider)
+            continue
+        ns_core = ProxyCore(ns.pool, provider=ns.provider)
+        # Share the provider's httpx client: one connection pool per provider,
+        # not one per tenant.
+        ns_core.client = provider_core.client
+        ns_core._free_sem = provider_core._free_sem
+        ns.core = ns_core
+    if _ns_registry.namespaces:
+        log.info("Namespaces wired: %s", ", ".join(sorted(_ns_registry.namespaces)))
 
     # Key health prober (disabled by default; ATLAS_HEALTH_PROBE_ENABLED=1)
     probers: dict[str, KeyProber] = {}
@@ -256,6 +279,36 @@ async def _reload_transforms_periodically() -> None:
             break
         except Exception as e:
             log.error("Error reloading transforms: %s", e)
+
+
+async def _reload_namespaces_periodically() -> None:
+    """Hot-reload data/proxy_data/namespaces.json every 10s.
+
+    New/changed namespaces are re-wired to their provider core here too, so a
+    tenant can be added without a restart.
+    """
+    while True:
+        try:
+            await asyncio.sleep(10)
+            changed = await _reload_namespaces()
+            if not changed:
+                continue
+            for ns_name, ns in _ns_registry.namespaces.items():
+                if ns.core is not None:
+                    continue
+                provider_core = routes.proxies.get(ns.provider)
+                if provider_core is None or provider_core.client is None:
+                    log.warning("Namespace '%s' not wired — provider '%s' unavailable", ns_name, ns.provider)
+                    continue
+                ns_core = ProxyCore(ns.pool, provider=ns.provider)
+                ns_core.client = provider_core.client
+                ns_core._free_sem = provider_core._free_sem
+                ns.core = ns_core
+                log.info("Namespace '%s' wired to provider '%s'", ns_name, ns.provider)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.error("Error reloading namespaces: %s", e)
 
 
 app = FastAPI(
