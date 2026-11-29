@@ -12,6 +12,17 @@ site-packages/
 # Atlas proxy API keys — keep credentials private
 openroute_keys.txt
 
+# Provider key files. openroute_keys.txt was already listed; the NVIDIA and
+# HuggingFace key files live in data/<provider>_data/ and hold the same class
+# of secret. Without these patterns a `git add data/` silently stages live
+# keys for every non-OpenRouter provider.
+data/openrouter_data/*.txt
+data/huggingface_data/*.txt
+data/nvda_data/*.txt
+# ...but keep the generator scripts / readme that may live beside them
+!data/*/README*
+!data/*/.*.example
+
 # Local environment file — holds machine-specific config and secrets
 .env
 .env.*

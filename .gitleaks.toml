@@ -1,0 +1,119 @@
+# Gitleaks configuration for Sharing_atlas
+# https://github.com/gitleaks/gitleaks
+
+title = "Sharing_atlas secret detection"
+
+[allowlist]
+description = "Allowlist for false positives"
+paths = [
+    "*.md",
+    "*.txt",
+    "*.example",
+    "*.sample",
+    "*.template",
+    "*.dist",
+    "README*",
+    "LICENSE*",
+    "CHANGELOG*",
+    ".gitignore",
+    ".gitattributes",
+]
+regexes = [
+    "(?i)example",
+    "(?i)test",
+    "(?i)dummy",
+    "(?i)placeholder",
+    "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}",
+    "[a-f0-9]{64}",
+]
+
+[allowlist.commits]
+messages = [
+    "(?i)fix.*secret",
+    "(?i)remove.*key",
+    "(?i)rotate.*credential",
+]
+
+[[rules]]
+id = "openrouter-api-key"
+description = "OpenRouter API keys"
+regex = "sk-or-v1-[a-zA-Z0-9]{32,}"
+tags = ["key", "openrouter"]
+
+[[rules]]
+id = "anthropic-api-key"
+description = "Anthropic API keys"
+regex = "sk-ant-[a-zA-Z0-9_-]{20,}"
+tags = ["key", "anthropic"]
+
+[[rules]]
+id = "openai-api-key"
+description = "OpenAI API keys"
+regex = "sk-[a-zA-Z0-9]{48,}"
+tags = ["key", "openai"]
+
+[[rules]]
+id = "generic-api-key"
+description = "Generic API key pattern"
+regex = "(?i)(api[_-]?key|apikey|secret[_-]?key|access[_-]?token|auth[_-]?token)\\s*[:=]\\s*[\"']?[a-zA-Z0-9_-]{20,}"
+tags = ["key", "generic"]
+
+[[rules]]
+id = "private-key"
+description = "Private keys (SSH, PGP, etc.)"
+regex = "-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----"
+tags = ["key", "private"]
+
+[[rules]]
+id = "database-url"
+description = "Database connection strings"
+regex = "(?i)(postgres|mysql|mongodb|redis)://[^\\s\"']+"
+tags = ["credential", "database"]
+
+[[rules]]
+id = "aws-access-key"
+description = "AWS Access Key ID"
+regex = "AKIA[0-9A-Z]{16}"
+tags = ["key", "aws"]
+
+[[rules]]
+id = "home-directory-path"
+description = "Linux home directory paths"
+regex = "/home/[^/]+/"
+tags = ["path", "private"]
+
+[[rules]]
+id = "root-directory-path"
+description = "Root directory paths"
+regex = "/root/"
+tags = ["path", "private"]
+
+[[rules]]
+id = "macos-home-path"
+description = "macOS home directory paths"
+regex = "/Users/[^/]+/"
+tags = ["path", "private"]
+
+[[rules]]
+id = "windows-home-path"
+description = "Windows home directory paths"
+regex = "C:\\\\Users\\\\[^\\\\]+\\\\"
+tags = ["path", "private"]
+
+[[rules]]
+id = "ssh-directory"
+description = "SSH directory references"
+regex = "\\.ssh/"
+tags = ["path", "ssh"]
+
+[[rules]]
+id = "aws-config"
+description = "AWS config directory"
+regex = "\\.aws/"
+tags = ["path", "aws"]
+
+[[rules]]
+id = "env-file"
+description = "Environment files with secrets"
+regex = "\\.env\\.(local|production|staging)"
+tags = ["credential", "env"]

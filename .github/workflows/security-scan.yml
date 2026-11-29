@@ -1,0 +1,32 @@
+name: Security Scan
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main, feat/**]
+
+jobs:
+  secret-scan:
+    name: Scan for secrets and private paths
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Need full history for origin/main...HEAD diff
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run secret scanner
+        run: |
+          python .github/scripts/scan_secrets.py --push
+
+      - name: Run additional secret scanners
+        uses: gitleaks/gitleaks-action@v2
+        with:
+          config: .gitleaks.toml
