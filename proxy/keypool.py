@@ -13,6 +13,7 @@ from .config import (
     COOLDOWN_BASE_SECONDS,
     COOLDOWN_MAX_SECONDS,
     NV_KEY_PREFIX,
+    HF_KEY_PREFIX,
     MAX_CONSECUTIVE_ERRORS,
     MAX_CONCURRENT_PER_KEY,
     RETRY_STATUSES,
@@ -611,7 +612,7 @@ class KeyPool:
         return self._keys[i].key, self._keys[i].index, False
 
 
-_KEY_PREFIXES = ("sk-", "sk-ant-", "sk-proj-", "sk-openai-", NV_KEY_PREFIX)
+_KEY_PREFIXES = ("sk-", "sk-ant-", "sk-proj-", "sk-openai-", NV_KEY_PREFIX, HF_KEY_PREFIX)
 
 
 def load_keys(path: str) -> List[str]:

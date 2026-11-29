@@ -1,7 +1,7 @@
 """Atlas model discovery, ranking and caching layer.
 
 Reusable abstraction over the upstream model catalogues:
-OpenRouter and NVIDIA.  Both are PUBLIC APIs — no auth required.
+OpenRouter, HuggingFace, and NVIDIA.  Both OpenRouter and HuggingFace are PUBLIC APIs — no auth required.
 Each provider has a parser, a discovery entry point, and ranking is
 shared via `rank()` + `filter_relevant()`.
 
@@ -10,6 +10,7 @@ Public surface:
     rank()         — rank models for coding/reasoning/agentic workloads
     filter_relevant() — drop embeddings/audio/speech/moderation/rerank
     openrouter_models()  — async, returns list[Model] for OpenRouter
+    huggingface_models() — async, returns list[Model] for HuggingFace
     nvidia_models()      — async, returns list[Model] for NVIDIA
     PROVIDER_MENU  — list of ProviderMenu entries for the picker
 """
@@ -35,14 +36,14 @@ class Model:
     """A single model returned by a provider catalogue."""
     id: str
     name: str
-    provider: str                              # "openrouter" | "nvidia"
-    pricing: dict = field(default_factory=dict)   # raw pricing dict (strings → float)
+    provider: str  # "openrouter" | "huggingface" | "nvidia"
+    pricing: dict = field(default_factory=dict)  # raw pricing dict (strings → float)
     context_length: int = 0
     modalities: list[str] = field(default_factory=list)  # ["text"], ["text","image"], etc.
-    tasks: list[str] = field(default_factory=list)       # ["conversational"], ["coding"], etc.
+    tasks: list[str] = field(default_factory=list)  # ["conversational"], ["coding"], etc.
     architecture: str = ""
     benchmarks: dict = field(default_factory=dict)
-    score_hint: float = 0.0                    # provider-specific signal (popularity, leaderboard rank)
+    score_hint: float = 0.0  # provider-specific signal (popularity, leaderboard rank)
     raw: dict = field(default_factory=dict)
 
     @property
@@ -130,8 +131,8 @@ _RANK_WEIGHTS = {
     "task_agentic": 35,
     "task_reasoning": 30,
     "context_length": 0.0005,
-    "free_bonus": 30,             # tie-breaker: free models slightly preferred
-    "score_hint": 50.0,           # provider signal (leaderboard rank) — scales by value
+    "free_bonus": 30,  # tie-breaker: free models slightly preferred
+    "score_hint": 50.0,  # provider signal (leaderboard rank) — scales by value
 }
 
 
@@ -389,17 +390,106 @@ def _parse_nvidia(item: dict) -> Model:
 
 
 # ---------------------------------------------------------------------------
+# HuggingFace
+# ---------------------------------------------------------------------------
+
+HF_CATALOGUE_URL = "https://huggingface.co/api"
+HF_MODELS = [
+    # Popular text generation models on HuggingFace Inference API
+    # These are known working models that can be called via the API
+    "mistralai/Mistral-7B-Instruct-v0.2",
+    "mistralai/Mistral-7B-v0.1",
+    "microsoft/DialoGPT-medium",
+    "google/gemma-2b-it",
+    "google/gemma-7b-it",
+    "meta-llama/Meta-Llama-3-8B-Instruct",
+    "meta-llama/Meta-Llama-3-70B-Instruct",
+    "Qwen/Qwen2.5-7B-Instruct",
+    "Qwen/Qwen2.5-72B-Instruct",
+]
+
+
+async def huggingface_models(repo_root: Path, ttl: int = CACHE_TTL_SECONDS) -> list[Model]:
+    """Fetch HuggingFace models.
+    
+    HuggingFace Inference API exposes popular models. We use a curated list
+    of known-working text generation models since there's no public model
+    discovery endpoint. Models are returned with their HF API IDs.
+    """
+    cached = load_cached(repo_root, "huggingface", ttl)
+    if cached is not None:
+        return rank(cached)
+
+    models = []
+    for model_id in HF_MODELS:
+        try:
+            # Verify model exists and get metadata
+            async with httpx.AsyncClient(timeout=10.0) as c:
+                r = await c.get(f"{HF_CATALOGUE_URL}/api/models/{model_id}")
+                if r.status_code == 200:
+                    data = r.json()
+                    models.append(_parse_huggingface(model_id, data))
+        except httpx.HTTPError:
+            continue
+
+    models = filter_relevant(models)
+    models = rank(models)
+    save_cache(repo_root, "huggingface", models)
+    return models
+
+
+def _parse_huggingface(model_id: str, data: dict) -> Model:
+    """Parse HuggingFace model metadata into a Model object."""
+    # Infer capabilities from tags and config
+    tags = set(data.get("tags", []))
+    config = data.get("config", {}) or {}
+    
+    modalities = ["text"]
+    tasks = ["conversational"]
+    
+    # Check for code-related tags
+    if any("code" in t.lower() for t in tags):
+        tasks.append("coding")
+    if any("agent" in t.lower() or "assistant" in t.lower() for t in tags):
+        tasks.append("agentic")
+    if any("reasoning" in t.lower() or "math" in t.lower() for t in tags):
+        tasks.append("reasoning")
+    
+    # Check for instruction-following models
+    if "instruct" in model_id.lower():
+        tasks.append("conversational")
+    
+    # Estimate context length from config
+    context_length = data.get("context_length", 4096) or config.get("max_position_embeddings", 4096)
+    
+    return Model(
+        id=model_id,
+        name=model_id.split("/")[-1],
+        provider="huggingface",
+        pricing=data.get("pricing", {}),
+        context_length=context_length,
+        modalities=modalities,
+        tasks=tasks,
+        architecture=config.get("architectures", ["text-generation"])[0] if config.get("architectures") else "text-generation",
+        benchmarks={},
+        score_hint=0.5,  # Default ranking
+        raw=data,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Provider menu
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class ProviderMenu:
-    key: str           # "openrouter" | "nvidia"
-    label: str         # "OpenRouter"
+    key: str  # "openrouter" | "huggingface" | "nvidia"
+    label: str  # "OpenRouter"
     description: str
 
 
 PROVIDER_MENU = [
     ProviderMenu("openrouter", "OpenRouter", "400+ models, free tier, agentic leaderboard"),
+    ProviderMenu("huggingface", "HuggingFace", "HF Inference API, pay-per-token"),
     ProviderMenu("nvidia", "NVIDIA", "NIM inference endpoints, no key required"),
 ]
