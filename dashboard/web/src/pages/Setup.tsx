@@ -4,15 +4,17 @@ import { api } from "../lib/api";
 export default function Setup({ onDone }: { onDone: () => void }) {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [token, setToken] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
 
   async function complete() {
     setErr("");
     if (password !== confirm) return setErr("Passwords do not match");
+    if (!token.trim()) return setErr("Setup token is required");
     setBusy(true);
     try {
-      await api.setupComplete({ password });
+      await api.setupComplete({ password, token: token.trim() });
       setTimeout(onDone, 700);
     } catch (e: any) {
       setErr(e.message);
@@ -33,6 +35,17 @@ export default function Setup({ onDone }: { onDone: () => void }) {
         </div>
         {err && <div className="form-error">{err}</div>}
         <div className="field">
+          <label>Setup token</label>
+          <input
+            className="input"
+            type="text"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            placeholder="Run 'atlas dashboard setup-token' and paste here"
+            autoFocus
+          />
+        </div>
+        <div className="field">
           <label>Password</label>
           <input
             className="input"
@@ -40,7 +53,6 @@ export default function Setup({ onDone }: { onDone: () => void }) {
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="12+ chars, mixed"
-            autoFocus
           />
         </div>
         <div className="field">
@@ -55,7 +67,7 @@ export default function Setup({ onDone }: { onDone: () => void }) {
         </div>
         <button
           className="btn btn-primary btn-block"
-          disabled={busy || !password || !confirm}
+          disabled={busy || !password || !confirm || !token.trim()}
           onClick={complete}
         >
           {busy ? "Creating…" : "Create password"}
