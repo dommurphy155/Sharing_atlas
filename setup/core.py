@@ -208,12 +208,14 @@ def append_keys(path: Path, new_keys: list[str]) -> int:
     return len(to_add)
 
 
-KEY_PREFIXES = ("sk-", "sk-ant-", "sk-proj-", "sk-openai-", "nvapi-")
+KEY_PREFIXES = ("sk-", "sk-ant-", "sk-proj-", "sk-openai-", "nvapi-", "hf_")
+
 """Accepted key prefixes, mirroring ``proxy.keypool._KEY_PREFIXES``.
 
 Duplicated rather than imported: ``setup.core`` is stdlib-only and must run
 before third-party deps (and therefore ``proxy.*``) are importable.  Keep the
-two in sync — ``tests/test_windows_shim.py`` guards the ``sk-`` cases.
+two in sync — ``tests/test_key_handling.py`` guards the whole tuple, and
+``tests/test_windows_shim.py`` guards the ``sk-`` cases.
 """
 
 
@@ -222,9 +224,11 @@ def key_prefix_ok(key: str) -> bool:
 
     Mirrors ``proxy.keypool._KEY_PREFIXES`` — the loader that actually decides
     whether a key is usable.  It accepts any ``sk-`` key (OpenRouter's
-    ``sk-or-``, plus ``sk-ant-``/``sk-proj-``/``sk-openai-``) and NVIDIA's
-    ``nvapi-``.  Requiring ``sk-or-`` here warned on keys the proxy would
-    happily load, so the check was a false negative rather than a safeguard.
+    ``sk-or-``, plus ``sk-ant-``/``sk-proj-``/``sk-openai-``), NVIDIA's
+    ``nvapi-`` and HuggingFace's ``hf_``.  Requiring ``sk-or-`` here warned on
+    keys the proxy would happily load, so the check was a false negative rather
+    than a safeguard.  The same applies to ``hf_``: the wizard must not warn
+    on a key the proxy loads.
     """
     return key.startswith(KEY_PREFIXES)
 

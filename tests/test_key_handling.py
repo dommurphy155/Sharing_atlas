@@ -31,7 +31,13 @@ PROXY_ACCEPTED = [
     "nvapi-abc",
 ]
 
-NOT_KEYS = ["", "   ", "hf_abc", "key=abc", "Bearer sk-or-v1-abc", "sk", "nvapi"]
+NOT_KEYS = ["", "   ", "key=abc", "Bearer sk-or-v1-abc", "sk", "nvapi", "hf", "xyz-"]
+
+"""``hf_abc`` is deliberately absent: HuggingFace keys are a real provider
+prefix (``hf_``), so a HF key must be accepted — see PROXY_ACCEPTED.
+``hf`` and ``xyz-`` remain rejected: a bare prefix with no key material
+matches no entry in either prefix tuple.
+"""
 
 
 class TestKeyPrefixOk:

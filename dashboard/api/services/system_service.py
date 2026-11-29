@@ -136,12 +136,46 @@ def health_checks() -> Dict[str, Any]:
     return {"checks": checks, "ok": all(c["ok"] for c in checks)}
 
 
+def _critical_files() -> List[Path]:
+    """Every file whose contents must not be readable by group/other.
+
+    The original implementation listed only the *active* provider's key file,
+    so an inactive provider's keys were invisible: an HF or NVIDIA key sitting
+    at 0664 passed as "all 0600" as long as the active provider's file was
+    fine. Keys are per-provider by design, so every provider's file is
+    checked. The list comes from proxy.config's PROVIDERS registry — the same
+    single source the proxy itself loads from, so a provider added later is
+    covered without touching this function.
+    """
+    from ..config import DB_PATH, ENV_FILE
+    from .config_service import _proxy_config
+
+    files = [DB_PATH, ENV_FILE, _key_file()]
+    try:
+        cfg = _proxy_config()
+        for cfg_p in cfg.PROVIDERS.values():
+            files.append(Path(cfg_p.key_file))
+            dead = getattr(cfg_p, "dead_keys_file", "")
+            if dead:
+                files.append(Path(dead))
+    except Exception:  # noqa: BLE001 — degrade to the active-provider list
+        return files
+
+    # Deduplicate while keeping order (dead_keys_file can alias key_file).
+    seen = set()
+    out: List[Path] = []
+    for p in files:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
 def _perms_ok() -> bool:
     """Verify critical files have owner-only permissions."""
     import stat
-    from ..config import DB_PATH, ENV_FILE
-    critical = [DB_PATH, ENV_FILE, _key_file()]
-    for p in critical:
+    for p in _critical_files():
         try:
             st = p.stat()
             mode = stat.S_IMODE(st.st_mode)
@@ -154,9 +188,8 @@ def _perms_ok() -> bool:
 
 def _perms_detail() -> str:
     import stat
-    from ..config import DB_PATH, ENV_FILE
     issues = []
-    for p in [DB_PATH, ENV_FILE, _key_file()]:
+    for p in _critical_files():
         try:
             mode = stat.S_IMODE(p.stat().st_mode)
             if mode & 0o077:

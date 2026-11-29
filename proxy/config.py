@@ -627,17 +627,26 @@ LOG_REQUEST_ID: bool = _env_bool("LOG_REQUEST_ID", True)
 REASONING_MODE: str = _env("ATLAS_REASONING_MODE", "dedupe")
 
 
-# ---------------------------------------------------------------------------
 # Per-request override features
 # ---------------------------------------------------------------------------
 PER_REQUEST_PROVIDER_ENABLED: bool = _env_bool("ATLAS_PER_REQUEST_PROVIDER_ENABLED", False)
 """When True, clients can override the active provider per request via
-the `X-Atlas-Provider` header (values: openrouter, huggingface, nvidia)."""
+the X-Atlas-Provider header (values: openrouter, huggingface, nvidia)."""
 
 PER_REQUEST_MODEL_ENABLED: bool = _env_bool("ATLAS_PER_REQUEST_MODEL_ENABLED", False)
 """When True, clients can override the default model per request via
-the `X-Atlas-Model` header. Only honored when PER_REQUEST_PROVIDER_ENABLED
+the X-Atlas-Model header. Only honored when PER_REQUEST_PROVIDER_ENABLED
 is also True or the provider matches the active provider."""
+
+
+# ---------------------------------------------------------------------------
+# IP Rate Limiting
+# ---------------------------------------------------------------------------
+RATE_LIMIT_WINDOW: int = _env_int("RATE_LIMIT_WINDOW", 60)
+"""Time window for IP rate limiting in seconds (default: 60)."""
+
+RATE_LIMIT_MAX: int = _env_int("RATE_LIMIT_MAX", 100)
+"""Maximum requests per IP per window (default: 100)."""
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +682,26 @@ def filter_hf_keys(keys: list[str], dead_keys: set[str]) -> list[str]:
     return [k for k in keys if k not in dead]
 
 
+def _secure_key_write(p: Path, write_fn) -> None:
+    """Write a key file so only the owner can read it.
+
+    Every writer must go through here. ``open(path, "w")`` and
+    ``Path.write_text`` create/truncate with the process umask — which is
+    002 on this box, so a key file ends up group-readable (0664). That is
+    what the System page's "file permissions" check reports on. The same
+    applies to an already-existing file: a truncating write keeps its old
+    mode, so the mode is forced on every call.
+    """
+    import os
+    import stat
+
+    write_fn(p)
+    try:
+        os.chmod(p, stat.S_IRUSR | stat.S_IWUSR)  # 0o600
+    except OSError as e:
+        log.warning("Could not tighten permissions on %s: %s", p, e)
+
+
 def add_dead_hf_key(key: str) -> bool:
     """Append a key to dead_hf_keys.txt.
 
@@ -685,8 +714,12 @@ def add_dead_hf_key(key: str) -> bool:
         if key in existing:
             return False
         p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "a", encoding="utf-8") as f:
-            f.write(f"{key}\n")
+
+        def _do(fp: Path) -> None:
+            with open(fp, "a", encoding="utf-8") as f:
+                f.write(f"{key}\n")
+
+        _secure_key_write(p, _do)
         log.info("HF key added to dead_hf_keys.txt (will be removed from active file on reload)")
         return True
     except Exception as e:
@@ -710,11 +743,11 @@ def remove_hf_key(key: str) -> bool:
         kept = [line for line in lines if line.strip() != key]
         if len(kept) == len(lines):
             return False  # key not in file
-        p.write_text("".join(kept), encoding="utf-8")
-        log.info("HF key removed from hf_keys.txt (%d lines → %d)", len(lines), len(kept))
+        _secure_key_write(p, lambda fp: fp.write_text("".join(kept), encoding="utf-8"))
+        log.info("HF key removed from hf_keys.txt (%d lines → %d lines)", len(lines), len(kept))
         return True
     except Exception as e:
-        log.error("Failed to remove HF key from hf_keys.txt: %s", e)
+        log.error("Failed to remove HF key: %s", e)
         return False
 
 
@@ -755,7 +788,9 @@ def migrate_hf_active_keys() -> tuple[int, int]:
         ]
         removed = len(lines) - len(kept)
         if removed > 0:
-            active_p.write_text("".join(kept), encoding="utf-8")
+            _secure_key_write(
+                active_p, lambda fp: fp.write_text("".join(kept), encoding="utf-8")
+            )
             log.info(
                 "Startup migration: removed %d dead keys from hf_keys.txt "
                 "(kept %d usable keys)",
