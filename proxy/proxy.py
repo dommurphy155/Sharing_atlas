@@ -43,6 +43,7 @@ from .config import (
 )
 from .circuit import get_circuit_registry
 from .metrics import record_request
+from .cache import cache as _stream_cache
 from .keypool import KeyPool, load_keys, KeyState
 from .utils import dumps, is_openai_done_frame, loads
 from . import prettylog as pl
@@ -398,6 +399,73 @@ class ProxyCore:
                 s.get("in_flight", 0),
             )
 
+    def _replay_cached_stream(
+        self, frames: list[bytes], request_id: str
+    ) -> StreamingResponse:
+        """Build a StreamingResponse that replays cached SSE frames."""
+        delay = _stream_cache.replay_delay_ms / 1000.0
+
+        async def _replay() -> AsyncIterator[bytes]:
+            for f in frames:
+                if delay:
+                    await asyncio.sleep(delay)
+                yield f
+
+        return StreamingResponse(
+            _replay(),
+            status_code=200,
+            headers={
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache, no-transform",
+                "x-accel-buffering": "no",
+                "connection": "keep-alive",
+                "x-atlas-cache": "hit",
+                "x-request-id": request_id,
+            },
+            media_type="text/event-stream",
+        )
+
+    def _wrap_stream_for_cache(
+        self, response: StreamingResponse, cache_key: str
+    ) -> StreamingResponse:
+        """Wrap a StreamingResponse so its frames are recorded in the cache.
+
+        Falls through untouched on any error — the cache must never break
+        a live stream.
+        """
+        original_iter = response.body_iterator
+        frames: list[bytes] = []
+
+        async def _recording() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in original_iter:
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8")
+                    elif isinstance(chunk, memoryview):
+                        chunk = chunk.tobytes()
+                    frames.append(bytes(chunk))
+                    yield chunk
+            except Exception as e:  # noqa: BLE001 - never break the client stream
+                log.debug("cache recording aborted (%s): %s", cache_key[:8], e)
+                raise
+            else:
+                try:
+                    _stream_cache.put(cache_key, frames)
+                except Exception as e:  # noqa: BLE001
+                    log.debug("cache store failed (%s): %s", cache_key[:8], e)
+
+        new_headers = {
+            k: v for k, v in response.headers.items()
+            if k.lower() not in ("content-length",)
+        }
+        new = StreamingResponse(
+            _recording(),
+            status_code=response.status_code,
+            headers=new_headers,
+            media_type=response.media_type,
+        )
+        return new
+
     def _headers(
         self, key: str, extra: Optional[Dict[str, str]] = None
     ) -> Dict[str, str]:
@@ -420,7 +488,26 @@ class ProxyCore:
         stream: bool = False,
         request_id: str = "",
         affinity_id: str | None = None,
+        cache: bool = True,
     ) -> Response | StreamingResponse:
+        # Feature #8: response cache lookup (streaming only). `cache=False`
+        # bypasses both lookup and store (Cache-Control: no-cache).
+        _parsed_body: Optional[dict] = None
+        if stream and cache and _stream_cache.enabled:
+            try:
+                _parsed_body = loads(body) if body else None
+            except Exception:
+                _parsed_body = None
+            if isinstance(_parsed_body, dict):
+                ck = _stream_cache.key_for(_parsed_body, self.provider)
+                frames = _stream_cache.get(ck)
+                if frames:
+                    from .metrics import record_cache_op
+                    record_cache_op("hit")
+                    log.info("req=%s cache HIT (%d frames) provider=%s", request_id, len(frames), self.provider)
+                    return self._replay_cached_stream(frames, request_id)
+                from .metrics import record_cache_op
+                record_cache_op("miss")
         assert self.client is not None
         last_error: Optional[Exception] = None
         last_status = 502
@@ -493,6 +580,12 @@ class ProxyCore:
                     if isinstance(result, StreamingResponse):
                         result.headers["x-request-id"] = request_id
                         record_request(self.provider, _endpoint, stream, 200, time.perf_counter() - _metrics_t0)
+                        # Feature #8: record the frames for dedup replay.
+                        # Only when this request actually consulted the cache
+                        # (i.e. it was a miss) and the caller allows caching.
+                        if cache and _stream_cache.enabled and isinstance(_parsed_body, dict):
+                            ck = _stream_cache.key_for(_parsed_body, self.provider)
+                            return self._wrap_stream_for_cache(result, ck)
                         return result
                     # --- 400 repair-and-retry for streaming (pre-stream 400) ---
                     if result.status_code == 400:

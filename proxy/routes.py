@@ -545,6 +545,19 @@ async def health_probe() -> Dict[str, Any]:
     }
 
 
+@router.get("/health/cache")
+async def health_cache() -> Dict[str, Any]:
+    """Streaming response cache statistics (Feature #8)."""
+    from .cache import cache as _c
+    return {"status": "ok", "cache": _c.get_stats()}
+
+
+def _cache_allowed(request: Request) -> bool:
+    """Feature #8: honour Cache-Control: no-cache / no-store from the client."""
+    cc = (request.headers.get("cache-control") or "").lower()
+    return "no-cache" not in cc and "no-store" not in cc
+
+
 @router.get("/metrics")
 async def metrics_endpoint() -> Response:
     """Prometheus metrics scrape endpoint."""
@@ -891,6 +904,7 @@ async def responses_api(request: Request) -> Response:
         stream=stream,
         request_id=rid,
         affinity_id=affinity_id,
+        cache=_cache_allowed(request),
     )
 
     if not stream or not hasattr(resp, "body_iterator"):
@@ -1250,6 +1264,7 @@ async def chat_completions(request: Request) -> Response:
         stream=stream,
         request_id=rid,
         affinity_id=affinity_id,
+        cache=_cache_allowed(request),
     )
 
     # Self-healing retry: some providers alias reasoning/reasoning_content
@@ -1362,6 +1377,7 @@ async def messages(request: Request) -> Response:
         extra_headers=extra,
         stream=stream,
         request_id=rid,
+        cache=_cache_allowed(request),
     )
 
     # Self-healing retry: some providers alias reasoning/reasoning_content
