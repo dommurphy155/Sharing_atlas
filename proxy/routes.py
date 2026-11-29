@@ -44,8 +44,13 @@ from .translation import (
 from .system_prompt import detect_harness
 from .utils import dumps, loads, request_id, ws_request_id
 from . import prettylog as pl
+from .rate_limit import IPRateLimiter, create_rate_limiter
+from .request_logger import get_request_logger
 
 log = get_logger(__name__)
+
+# Initialize IP rate limiter from environment variables
+_RATE_LIMITER = create_rate_limiter()
 
 router = APIRouter()
 
@@ -478,8 +483,32 @@ proxies: dict[str, ProxyCore] = {}
 probers: dict[str, Any] = {}
 
 
+def _extract_client_ip(request: Request) -> str | None:
+    """Extract the real client IP from the request, considering proxies.
+    
+    Checks X-Forwarded-For, X-Real-IP headers before falling back to direct IP.
+    """
+    # Check X-Forwarded-For header (most common proxy header)
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        # Take the first IP in the comma-separated list (original client)
+        return forwarded.split(",")[0].strip().split(":")[0]
+    
+    # Check X-Real-IP header (nginx standard)
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip:
+        return real_ip.strip().split(":")[0]
+    
+    # Fall back to direct client address
+    client = request.client
+    if client and client.host:
+        return client.host
+    
+    return None
+
+
 @router.get("/")
-async def root() -> Dict[str, Any]:
+async def root(request: Request) -> Dict[str, Any]:
     total_keys = sum(p.pool.stats()["total"] for p in proxies.values())
     healthy_keys = sum(p.pool.stats()["healthy"] for p in proxies.values())
     return {
@@ -501,16 +530,36 @@ async def root() -> Dict[str, Any]:
 
 
 @router.get("/health")
-async def health() -> Dict[str, Any]:
+async def health(request: Request) -> Dict[str, Any]:
+    # Rate limiting for health endpoint (DDoS protection)
+    client_ip = _extract_client_ip(request)
+    if _RATE_LIMITER and client_ip:
+        if not _RATE_LIMITER.allow_request(client_ip):
+            return {
+                "status": "rate_limited",
+                "error": "Too many health check requests",
+                "retry_after": 60,
+                "client_ip": "***",  # Masked for privacy
+            }
+    
     total_keys = sum(p.pool.stats()["total"] for p in proxies.values())
     healthy_keys = sum(p.pool.stats()["healthy"] for p in proxies.values())
+    
+    # Include latency info per provider
+    providers_info = {}
+    for name, p in proxies.items():
+        stats = p.pool.stats()
+        providers_info[name] = {
+            **stats,
+            "provider": p.provider,
+        }
+    
     return {
         "status": "ok" if healthy_keys > 0 else "degraded",
         "keys": {"total": total_keys, "healthy": healthy_keys},
-        "providers": {
-            name: p.pool.stats() for name, p in proxies.items()
-        },
+        "providers": providers_info,
         "listen": f"{LISTEN_HOST}:{LISTEN_PORT}",
+        "rate_limit_remaining": _RATE_LIMITER.remaining_requests(client_ip) if _RATE_LIMITER and client_ip else None,
     }
 
 
