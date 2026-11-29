@@ -31,6 +31,7 @@ from .config import (
 from .circuit import get_circuit_registry
 from .metrics import registry as metrics_registry, record_request, sync_pool_metrics, sync_circuit_metrics
 from .harness_routing import reload as reload_harness_routing, get_route as get_harness_route
+from .transforms import reload as reload_transforms, resolve_selections as _resolve_transforms, apply_pipeline as _apply_transforms
 from .proxy import ProxyCore
 from .translation import (
     prepare_chat_body,
@@ -145,6 +146,30 @@ def _apply_harness_route(body: Dict[str, Any], harness: Any) -> None:
     if route.reasoning_mode:
         from .translation import _cache_reasoning_mode
         _cache_reasoning_mode(body.get("model", "") or "default", route.reasoning_mode)
+
+
+def _run_request_transforms(request: Request, body: Dict[str, Any], harness: Any, rid: str) -> Dict[str, Any]:
+    """Feature #5: run the pluggable request transform pipeline.
+
+    Honours the X-Atlas-Transforms header, else the pipeline.json default.
+    Returns the (possibly rewritten) body. Never raises.
+    """
+    try:
+        names = _resolve_transforms(request.headers.get("x-atlas-transforms"))
+    except Exception:
+        return body
+    if not names:
+        return body
+    ctx = {
+        "hook": "transform_request",
+        "harness": getattr(harness, "name", "generic"),
+        "request_id": rid,
+    }
+    try:
+        return _apply_transforms(names, body, ctx) or body
+    except Exception as e:
+        log.warning("req=%s transform pipeline failed: %s", rid, e)
+        return body
 
 
 def _get_provider_urls(provider: str) -> tuple[str, str]:
@@ -545,6 +570,17 @@ async def health_probe() -> Dict[str, Any]:
     }
 
 
+@router.get("/health/transforms")
+async def health_transforms() -> Dict[str, Any]:
+    """Pluggable transform pipeline status (Feature #5)."""
+    from . import transforms as _t
+    return {
+        "status": "ok",
+        "discovered": _t.discover(),
+        "state": _t.get_stats(),
+    }
+
+
 @router.get("/health/cache")
 async def health_cache() -> Dict[str, Any]:
     """Streaming response cache statistics (Feature #8)."""
@@ -889,6 +925,9 @@ async def responses_api(request: Request) -> Response:
     _harness = detect_harness(dict(request.headers))
     _apply_harness_route(body, _harness)
     body = prepare_chat_body(body, harness=_harness)
+    # Feature #5: pluggable request transform pipeline (after translation,
+    # so transforms always see canonical OpenAI-format messages).
+    body = _run_request_transforms(request, body, _harness, rid) or body
     stream = bool(body.get("stream", False))
     payload = dumps(body)
     _payload_path = _dump_payload(rid, "", body)
@@ -1248,6 +1287,8 @@ async def chat_completions(request: Request) -> Response:
     _harness = detect_harness(dict(request.headers))
     _apply_harness_route(body, _harness)
     body = prepare_chat_body(body, harness=_harness)
+    # Feature #5: pluggable request transform pipeline.
+    body = _run_request_transforms(request, body, _harness, rid) or body
     stream = bool(body.get("stream", False))
     payload = dumps(body)
 
@@ -1352,6 +1393,7 @@ async def messages(request: Request) -> Response:
     _harness = detect_harness(dict(request.headers))
     _apply_harness_route(body, _harness)
     body = prepare_messages_body(body, harness=_harness) if not is_openai_compat else prepare_chat_body(body, harness=_harness)
+    body = _run_request_transforms(request, body, _harness, rid) or body
     _is_messages_endpoint = not is_openai_compat
     stream = bool(body.get("stream", False))
     payload = dumps(body)

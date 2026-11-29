@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import routes
 from .harness_routing import reload as _reload_harness_routing
+from .transforms import reload as _reload_transforms
 from .config import (
     CORS_ORIGINS,
     FALLBACK_KEY_FILE,
@@ -150,6 +151,8 @@ async def lifespan(app: FastAPI):
         reload_tasks.append(asyncio.create_task(_reload_keys_periodically(core.pool, provider_name)))
     # Harness routing config hot-reload (data/proxy_data/harness_config.json)
     reload_tasks.append(asyncio.create_task(_reload_harness_routing_periodically()))
+    # Transform pipeline hot-reload (data/transforms/pipeline.json + *.py)
+    reload_tasks.append(asyncio.create_task(_reload_transforms_periodically()))
 
     # Key health prober (disabled by default; ATLAS_HEALTH_PROBE_ENABLED=1)
     probers: dict[str, KeyProber] = {}
@@ -241,6 +244,18 @@ async def _reload_harness_routing_periodically() -> None:
             break
         except Exception as e:
             log.error("Error reloading harness routing: %s", e)
+
+
+async def _reload_transforms_periodically() -> None:
+    """Hot-reload data/transforms/pipeline.json and transform files every 10s."""
+    while True:
+        try:
+            await asyncio.sleep(10)
+            _reload_transforms()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.error("Error reloading transforms: %s", e)
 
 
 app = FastAPI(
