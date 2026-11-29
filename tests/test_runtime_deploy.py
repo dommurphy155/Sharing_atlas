@@ -112,35 +112,69 @@ class TestSwitchRepoRoot:
 class TestGeneratedUnitCarriesTheFeatureFlags:
     """Een unit zonder de per-request flags zet feature #1 stil uit."""
 
-    def _unit_text(self) -> str:
+    def _unit_text(self, tmp_path) -> str:
+        """Genereer de unit en lees hem terug uit een TIJDELIJKE map.
+
+        SystemdUserRuntime.install() schrijft naar
+        ``Path.home()/.config/systemd/user/<unit>`` — dat is de ECHTE,
+        geladen systemd-unit. Een test die dat aanroept overschrijft de live
+        installatie. Deze test deed dat, en clobberde de werkende unit met
+        /fake-paden terwijl hij groen was; de proxy bleef draaien uit
+        systemd's in-memory kopie, dus het levensgevaarpaste bij de volgende
+        daemon-reload of reboot. Daarom: home() naar tmp_path, en nergens
+        anders schrijven.
+
+        De /fake-paden hier zijn expres niet-bestaand: ze mogen de echte
+        installatie nooit raken.
+        """
         from bin.runtime import SystemdUserRuntime
-        env = rt.detect_env("nope.service")
+        env = rt.detect_env("nope-does-not-exist.service")
         r = SystemdUserRuntime(env, Path("/fake/root"), "atlas-proxy.service",
                                Path("/fake/.venv/bin/python"))
-        # Vang de unit op in plaats van te schrijven.
-        captured = {}
-        original = Path.write_text
-
-        def _capture(self, data, *a, **kw):
-            captured["text"] = data
-            return original(self, data, *a, **kw)
-
-        with patch.object(Path, "write_text", _capture), \
-             patch.object(Path, "mkdir", lambda *a, **k: None), \
+        with patch.object(Path, "home", return_value=tmp_path), \
              patch.object(rt, "_run_quiet", lambda *a, **k: None):
             r.install()
-        return captured.get("text", "")
+        written = tmp_path / ".config" / "systemd" / "user" / "atlas-proxy.service"
+        return written.read_text(encoding="utf-8")
 
-    def test_per_request_flags_are_in_the_unit(self):
-        text = self._unit_text()
+    def test_per_request_flags_are_in_the_unit(self, tmp_path):
+        text = self._unit_text(tmp_path)
         assert "ATLAS_PER_REQUEST_PROVIDER_ENABLED=1" in text
         assert "ATLAS_PER_REQUEST_MODEL_ENABLED=1" in text
 
-    def test_unit_still_reads_env_file_and_restarts(self):
-        text = self._unit_text()
+    def test_unit_still_reads_env_file_and_restarts(self, tmp_path):
+        text = self._unit_text(tmp_path)
         assert "EnvironmentFile=-" in text
         assert "Restart=on-failure" in text
         assert "ExecStart=" in text
+
+    def test_writes_only_inside_the_given_home(self, tmp_path):
+        """De wacht die hier miste.
+
+        install() schrijft standaard naar de ECHTE user-unit. Deze test drijft
+        home() naar tmp_path, maar de bewaking hieronder pakt het op als die
+        patch ooit weggaat: dan draait de test groen en staat er een /fake-unit
+        in de live systemd-map, die pas breekt bij de volgende daemon-reload.
+        """
+        self._unit_text(tmp_path)
+        produced = tmp_path / ".config" / "systemd" / "user" / "atlas-proxy.service"
+        assert produced.is_file()
+
+        # Buiten tmp_path mag niks zijn weggeschreven.
+        escaped = [
+            p for p in tmp_path.parent.iterdir()
+            if p.is_file() and "atlas-proxy.service" in p.name and p != produced
+        ]
+        assert not escaped, f"install() wrote outside tmp: {escaped}"
+
+        # En de live unit, als die al geïnstalleerd is, mag geen test-pad bevatten.
+        live = Path.home() / ".config" / "systemd" / "user" / "atlas-proxy.service"
+        if live.is_file() and live.resolve() != produced.resolve():
+            for line in live.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s.startswith("#"):
+                    continue
+                assert "/fake/" not in s, f"live unit has a test path: {s}"
 
 
 class TestDeployUnits:
