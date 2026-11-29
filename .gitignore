@@ -82,6 +82,11 @@ tsconfig.tsbuildinfo
 # Working notes and design docs stay out of the repo (removed in 22de889).
 docs/
 
+# Scratch audits, feature plans and bug reports written while working: they
+# describe decisions already recorded in the git history, so they go stale
+# rather than becoming documentation.
+audit/
+
 # Host-specific deploy files — reference this machine's live nginx config,
 # real IPs and cert paths. Tracked templates use SERVER_HOST placeholders.
 dashboard/deploy/nginx-live.conf
