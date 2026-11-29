@@ -448,11 +448,18 @@ WantedBy=multi-user.target
 
 class SystemdUserRuntime:
     def __init__(self, env: RuntimeEnv, repo_root: Path, service_name: str,
-                 venv_py: Path) -> None:
+                 venv_py: Path, unit_dir: Path | None = None) -> None:
         self.env = env
         self.repo_root = repo_root
         self.service_name = service_name
         self.venv_py = venv_py
+        # Where install() writes the unit. Defaults to the real user tree;
+        # a caller that owns the destination (tests, and any future "dry
+        # run") passes one explicitly. Without this parameter the only way
+        # to keep a test from clobbering the live unit was to monkeypatch
+        # Path.home(), which is exactly how a test did install a /fake/
+        # unit over a working one while still passing.
+        self.unit_dir = unit_dir or (Path.home() / ".config" / "systemd" / "user")
         self.info = RuntimeInfo(
             mode="systemd-user",
             label="systemd --user",
@@ -465,7 +472,7 @@ class SystemdUserRuntime:
         return _run_quiet(cmd, timeout=10.0)
 
     def install(self) -> tuple[bool, str]:
-        unit_dir = Path.home() / ".config" / "systemd" / "user"
+        unit_dir = self.unit_dir
         unit_path = unit_dir / self.service_name
 
         # Feature flags the proxy needs but that .env does not carry.
@@ -515,8 +522,7 @@ WantedBy=default.target
             self._run("disable", "--now", self.service_name)
         except Exception:
             pass
-        unit_dir = Path.home() / ".config" / "systemd" / "user"
-        unit_path = unit_dir / self.service_name
+        unit_path = self.unit_dir / self.service_name
         if unit_path.exists():
             try:
                 unit_path.unlink()
