@@ -16,7 +16,9 @@ from .config import (
     SECURITY_CONTACT, WEB_DIST,
 )
 from . import db
-from .routers import auth, system, keys, config, monitor, analytics, security, models
+from .routers import (
+    auth, system, keys, config, monitor, analytics, security, models, inspector,
+)
 from .services import analytics_service, log_service
 
 app = FastAPI(
@@ -285,6 +287,7 @@ app.include_router(monitor.router)     # /live, /logs — session required
 app.include_router(analytics.router)   # /analytics/* — session required
 app.include_router(security.router)    # /security/* — session + CSRF + reauth
 app.include_router(models.router)      # /models/* — session + CSRF + reauth
+app.include_router(inspector.router)   # /inspector/* — session required (+reauth on delete)
 
 
 @app.get("/api/health")

@@ -44,6 +44,7 @@ from .config import (
 from .circuit import get_circuit_registry
 from .metrics import record_request
 from .cache import cache as _stream_cache
+from .inspector import record as _record_request
 from .keypool import KeyPool, load_keys, KeyState
 from .utils import dumps, is_openai_done_frame, loads
 from . import prettylog as pl
@@ -489,6 +490,8 @@ class ProxyCore:
         request_id: str = "",
         affinity_id: str | None = None,
         cache: bool = True,
+        harness: str | None = None,
+        namespace: str | None = None,
     ) -> Response | StreamingResponse:
         # Feature #8: response cache lookup (streaming only). `cache=False`
         # bypasses both lookup and store (Cache-Control: no-cache).
@@ -513,6 +516,11 @@ class ProxyCore:
         last_status = 502
         _metrics_t0 = time.perf_counter()
         _endpoint = url.rsplit("/", 1)[-1] or "unknown"
+        # Feature #10: inspector bookkeeping (never breaks the request).
+        _ins_model: Optional[str] = None
+        _ins_harness: Optional[str] = harness
+        _ins_namespace: Optional[str] = namespace
+        _ins_tokens: tuple[Optional[int], Optional[int]] = (None, None)
 
         # Single authoritative point that overrides any client-supplied model
         # with the active provider's hardcoded default.
@@ -779,6 +787,11 @@ class ProxyCore:
                         _u = loads(data).get("usage") or {}
                     except Exception:
                         _u = {}
+                    # Feature #10: capture model + tokens for the inspector.
+                    _ins_model = loads(body).get("model") if body else None
+                    _ins_tokens = (
+                        _u.get("prompt_tokens"), _u.get("completion_tokens"),
+                    )
                     _tr.usage(
                         prompt_tokens=_u.get("prompt_tokens"),
                         completion_tokens=_u.get("completion_tokens"),
@@ -816,6 +829,16 @@ class ProxyCore:
                             headers={"x-request-id": request_id},
                         )
                     record_request(self.provider, _endpoint, stream, status, time.perf_counter() - _metrics_t0)
+                    _record_request(
+                        request_id=request_id, provider=self.provider,
+                        endpoint=_endpoint, model=_ins_model,
+                        harness=_ins_harness, namespace=_ins_namespace,
+                        status=status, affinity_id=affinity_id, key_index=key_idx,
+                        latency_ms=(time.perf_counter() - _metrics_t0) * 1000,
+                        prompt_tokens=_ins_tokens[0],
+                        completion_tokens=_ins_tokens[1],
+                        request_body=body, response_body=data,
+                    )
                     return Response(
                         content=data,
                         status_code=status,
@@ -845,6 +868,14 @@ class ProxyCore:
         msg = f"proxy upstream error after retries: {last_error}"
         log.error("req=%s %s", request_id, msg)
         record_request(self.provider, _endpoint, stream, last_status, time.perf_counter() - _metrics_t0)
+        _record_request(
+            request_id=request_id, provider=self.provider, endpoint=_endpoint,
+            model=_ins_model, harness=_ins_harness, namespace=_ins_namespace,
+            status=last_status, affinity_id=affinity_id, key_index=key_idx,
+            latency_ms=(time.perf_counter() - _metrics_t0) * 1000,
+            prompt_tokens=_ins_tokens[0], completion_tokens=_ins_tokens[1],
+            error=msg, request_body=body,
+        )
         return JSONResponse(
             status_code=last_status,
             content={

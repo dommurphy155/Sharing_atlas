@@ -611,6 +611,58 @@ async def health_transforms() -> Dict[str, Any]:
     }
 
 
+@router.get("/admin/requests")
+async def admin_requests(
+    request: Request,
+    provider: Optional[str] = None,
+    status: Optional[int] = None,
+    harness: Optional[str] = None,
+    namespace: Optional[str] = None,
+    model: Optional[str] = None,
+    endpoint: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> Response:
+    """Inspector: filtered request list (Feature #10).
+
+    Loopback-only via the dashboard; the proxy data plane is unauthenticated,
+    so this must never be exposed externally.
+    """
+    from . import inspector as _ins
+    return JSONResponse(_ins.query(
+        provider=provider, status=status, harness=harness, namespace=namespace,
+        model=model, endpoint=endpoint, limit=limit, offset=offset,
+    ))
+
+
+@router.get("/admin/requests/stats")
+async def admin_requests_stats() -> Response:
+    """Inspector aggregate counts (Feature #10)."""
+    from . import inspector as _ins
+    return JSONResponse({"status": "ok", **_ins.stats()})
+
+
+@router.get("/admin/requests/{request_id}")
+async def admin_request_detail(request_id: str) -> Response:
+    """Inspector: full record incl. bodies (Feature #10)."""
+    from . import inspector as _ins
+    row = _ins.get(request_id)
+    if row is None:
+        return JSONResponse(
+            {"error": {"message": f"No recorded request with id '{request_id}'", "type": "not_found"}},
+            status_code=404,
+        )
+    return JSONResponse(row)
+
+
+@router.delete("/admin/requests")
+async def admin_requests_clear() -> Response:
+    """Inspector: drop all recorded rows (Feature #10)."""
+    from . import inspector as _ins
+    n = _ins.clear()
+    return JSONResponse({"status": "ok", "cleared": n})
+
+
 @router.get("/health/namespaces")
 async def health_namespaces(request: Request) -> Response:
     """Multi-tenant namespace statistics (Feature #7). No secret material."""
@@ -1008,6 +1060,8 @@ async def responses_api(request: Request) -> Response:
         request_id=rid,
         affinity_id=affinity_id,
         cache=_cache_allowed(request),
+        harness=getattr(_harness, "name", None),
+        namespace=ns.name if ns is not None else None,
     )
 
     if not stream or not hasattr(resp, "body_iterator"):
@@ -1388,6 +1442,8 @@ async def chat_completions(request: Request) -> Response:
         request_id=rid,
         affinity_id=affinity_id,
         cache=_cache_allowed(request),
+        harness=getattr(_harness, "name", None),
+        namespace=ns.name if ns is not None else None,
     )
 
     # Self-healing retry: some providers alias reasoning/reasoning_content
@@ -1520,6 +1576,8 @@ async def messages(request: Request) -> Response:
         stream=stream,
         request_id=rid,
         cache=_cache_allowed(request),
+        harness=getattr(_harness, "name", None),
+        namespace=ns.name if ns is not None else None,
     )
 
     # Self-healing retry: some providers alias reasoning/reasoning_content
