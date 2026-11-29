@@ -123,11 +123,20 @@ def health_checks() -> Dict[str, Any]:
     checks.append({"name": "proxy reachable", "ok": h is not None,
                    "detail": (h or {}).get("status", "unreachable")})
     kh = proxy_client.key_health() or {}
-    summary = kh.get("summary", {})
+    # /health/keys returns {"providers": {"<name>": {"summary": {...}}}}, not a
+    # top-level "summary" — so a plain kh.get("summary") is always {} and this
+    # check read 0/0 even with a full healthy pool. Aggregate across every
+    # provider, because a pool with zero total keys on one provider is exactly
+    # what this check is meant to surface.
+    healthy = total = 0
+    for prov in kh.get("providers", {}).values():
+        s = prov.get("summary", {})
+        healthy += s.get("healthy", 0)
+        total += s.get("total", 0)
     checks.append({
         "name": "keypool has healthy keys",
-        "ok": (summary.get("healthy", 0) > 0),
-        "detail": f"{summary.get('healthy', 0)}/{summary.get('total', 0)} healthy",
+        "ok": healthy > 0,
+        "detail": f"{healthy}/{total} healthy",
     })
     checks.append({"name": "dashboard database", "ok": _db_ok(),
                    "detail": "write/read ok" if _db_ok() else "unavailable"})

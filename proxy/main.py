@@ -102,16 +102,32 @@ async def lifespan(app: FastAPI):
     # Randomises key order so fresh boots don't hammer the same keys in
     # sequence after repeated local testing/restarts.
     # Pure-Python (replaces `shuf`) so it works on macOS too.
-    _key_file = KEY_FILE
+    #
+    # Two details that bite if omitted:
+    #   1. The temp file is created with the process umask, which is 002 here
+    #      (0664). os.replace() then installs that file in place of the key
+    #      file, so every restart silently re-loosened it to group/world
+    #      readable — the source of the System page's "file permissions"
+    #      warning. chmod the temp file before replacing.
+    #   2. Use the ACTIVE provider's key file. Hard-coding KEY_FILE meant the
+    #      HF/NV pools never got shuffled (and their files never got the
+    #      tightening either).
+    _key_file = get_key_file()
     try:
         import random
         with open(_key_file, "r", encoding="utf-8") as f:
             lines = [ln for ln in f.read().splitlines() if ln.strip()]
         random.shuffle(lines)
         tmp = Path(str(_key_file) + ".tmp")
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write("\n".join(lines) + "\n")
-        os.replace(tmp, _key_file)
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(lines) + "\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, _key_file)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        os.chmod(_key_file, 0o600)
     except FileNotFoundError:
         pass  # no key file yet — pool starts empty and hot-reloads
     except Exception as e:
