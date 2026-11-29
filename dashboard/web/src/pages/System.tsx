@@ -118,6 +118,7 @@ export default function System() {
       <div className="strip">
         {[
           ["Proxy", unit.active === "active" ? "running" : unit.active || "unknown"],
+          ["Supervisor", unit.supervisor || "systemd"],
           ["Dashboard", dash.active === "active" ? "running" : dash.active || "unknown"],
           ["Health", d.health?.ok ? "all checks pass" : "check failed"],
           ["Disk free", diag?.disk_free_gb != null ? `${diag.disk_free_gb} GB` : "—"],
@@ -134,7 +135,15 @@ export default function System() {
           <KV
             rows={[
               ["Supervisor", unit.supervisor || "systemd"],
-              ["State", <Badge tone={unit.active === "active" ? "ok" : "bad"}>{unit.active}</Badge>],
+              [
+                "State",
+                <Badge tone={unit.active === "active" ? "ok" : "bad"}>
+                  {unit.active}
+                  {unit.active === "active" && "reachable" in unit && !unit.reachable
+                    ? " (not answering)"
+                    : ""}
+                </Badge>,
+              ],
               ["Sub-state", unit.sub || "—"],
               ["PID", unit.pid || "—"],
               ["Since", unit.since || "—"],

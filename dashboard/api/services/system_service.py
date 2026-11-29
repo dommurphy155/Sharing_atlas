@@ -50,23 +50,57 @@ def proxy_action(action: str) -> Dict[str, Any]:
 
 
 def proxy_unit_status() -> Dict[str, Any]:
-    """Status of the proxy under whatever supervisor actually owns it."""
-    from . import runtime_service
+    """Status of the proxy under whatever supervisor actually owns it.
+
+    Reachability is authoritative; the supervisor is only metadata.
+
+    This used to trust the runtime layer's ``running`` flag alone, but that
+    layer only knows about the supervisors it manages (systemd --user here).
+    A proxy started outside it — a bare ``python -m proxy.main``, a container,
+    another machine's forward — was reported ``inactive`` with a red badge
+    while still answering /health on :8788. The System page therefore showed
+    the proxy as down during the moments it was demonstrably up, which is the
+    worst possible failure mode for a status page.
+
+    So: probe the port first. ``probe_ok`` then feeds the same three-way
+    resolution as before — systemd unit when it is the live supervisor, the
+    runtime layer when it agrees something is running, otherwise "unmanaged"
+    with the reachable flag driving ``active``.
+    """
+    from . import runtime_service, proxy_client
     rt = runtime_service.status()
     unit = unit_status(PROXY_SERVICE)
     mode = (rt.get("mode") or "unknown").replace(" (tmux)", "").strip()
-    # The systemd unit is authoritative only when it is the live supervisor.
+    probe_ok = proxy_client.health() is not None
+
     if unit.get("active") == "active":
-        return {**unit, "supervisor": "systemd", "mode": rt.get("mode", "")}
+        return {**unit, "supervisor": "systemd", "mode": rt.get("mode", ""),
+                "reachable": probe_ok}
+    if rt.get("running"):
+        return {
+            "unit": mode,
+            "active": "active",
+            "sub": rt.get("session", ""),
+            "pid": 0,
+            "since": rt.get("message", ""),
+            "loaded": True,
+            "supervisor": mode,
+            "mode": rt.get("mode", ""),
+            "reachable": probe_ok,
+        }
+    # The runtime layer does not own a process, but something may still be
+    # serving. Report it honestly as unmanaged rather than calling it "inactive".
     return {
         "unit": mode,
-        "active": "active" if rt.get("running") else "inactive",
-        "sub": rt.get("session", ""),
+        "active": "active" if probe_ok else "inactive",
+        "sub": ("unmanaged process (answering on the proxy port)"
+                if probe_ok else rt.get("message", "")),
         "pid": 0,
-        "since": rt.get("message", ""),
+        "since": "running outside the managed supervisor",
         "loaded": True,
-        "supervisor": mode,
+        "supervisor": "unmanaged" if probe_ok else mode,
         "mode": rt.get("mode", ""),
+        "reachable": probe_ok,
     }
 
 
