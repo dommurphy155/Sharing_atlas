@@ -238,6 +238,11 @@ class CircuitBreakerRegistry:
         breaker = await self.get_breaker(provider)
         return breaker.get_stats()
 
+    async def get_state(self, provider: str) -> str:
+        """Get the current state string for a provider's breaker."""
+        breaker = await self.get_breaker(provider)
+        return breaker.stats.state.value
+
     async def force_state(self, provider: str, state: CircuitState) -> None:
         """Force breaker state (admin)."""
         breaker = await self.get_breaker(provider)

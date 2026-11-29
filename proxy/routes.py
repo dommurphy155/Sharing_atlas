@@ -29,6 +29,7 @@ from .config import (
     get_provider_config,
 )
 from .circuit import get_circuit_registry
+from .metrics import registry as metrics_registry, record_request, sync_pool_metrics, sync_circuit_metrics
 from .proxy import ProxyCore
 from .translation import (
     prepare_chat_body,
@@ -510,6 +511,23 @@ async def health_affinity() -> Dict[str, Any]:
             for name, p in proxies.items()
         },
     }
+
+
+@router.get("/metrics")
+async def metrics_endpoint() -> Response:
+    """Prometheus metrics scrape endpoint."""
+    from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+    # Refresh gauges that are cheap to sample on scrape
+    for name, core in proxies.items():
+        sync_pool_metrics(name, core.pool)
+    registry = get_circuit_registry()
+    for name, core in proxies.items():
+        state = await registry.get_state(name)
+        sync_circuit_metrics(name, {"state": state})
+    return Response(
+        content=generate_latest(metrics_registry),
+        media_type=CONTENT_TYPE_LATEST,
+    )
 
 
 

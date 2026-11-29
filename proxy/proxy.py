@@ -42,6 +42,7 @@ from .config import (
     NV_MODEL,
 )
 from .circuit import get_circuit_registry
+from .metrics import record_request
 from .keypool import KeyPool, load_keys, KeyState
 from .utils import dumps, is_openai_done_frame, loads
 from . import prettylog as pl
@@ -423,6 +424,8 @@ class ProxyCore:
         assert self.client is not None
         last_error: Optional[Exception] = None
         last_status = 502
+        _metrics_t0 = time.perf_counter()
+        _endpoint = url.rsplit("/", 1)[-1] or "unknown"
 
         # Single authoritative point that overrides any client-supplied model
         # with the active provider's hardcoded default.
@@ -488,6 +491,8 @@ class ProxyCore:
                         method, url, headers, body, key_idx, request_id, t0
                     )
                     if isinstance(result, StreamingResponse):
+                        result.headers["x-request-id"] = request_id
+                        record_request(self.provider, _endpoint, stream, 200, time.perf_counter() - _metrics_t0)
                         return result
                     # --- 400 repair-and-retry for streaming (pre-stream 400) ---
                     if result.status_code == 400:
@@ -528,6 +533,7 @@ class ProxyCore:
                         last_status = result.status_code
                         continue
                     result.headers["x-request-id"] = request_id
+                    record_request(self.provider, _endpoint, stream, result.status_code, time.perf_counter() - _metrics_t0)
                     return result
 
                 await self.pool.acquire(key_idx)
@@ -716,6 +722,7 @@ class ProxyCore:
                             },
                             headers={"x-request-id": request_id},
                         )
+                    record_request(self.provider, _endpoint, stream, status, time.perf_counter() - _metrics_t0)
                     return Response(
                         content=data,
                         status_code=status,
@@ -744,6 +751,7 @@ class ProxyCore:
 
         msg = f"proxy upstream error after retries: {last_error}"
         log.error("req=%s %s", request_id, msg)
+        record_request(self.provider, _endpoint, stream, last_status, time.perf_counter() - _metrics_t0)
         return JSONResponse(
             status_code=last_status,
             content={
