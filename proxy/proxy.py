@@ -32,8 +32,17 @@ from .config import (
     WRITE_TIMEOUT,
     get_default_model,
     get_logger,
+    get_provider_config,
+    provider_is_openai_compatible,
+    NVIDIA_CONFIG,
+    HF_CONFIG,
+    OPENROUTER_CONFIG,
+    OPENROUTER_MODEL,
+    HF_MODEL,
+    NV_MODEL,
 )
-from .keypool import KeyPool
+from .circuit import get_circuit_registry
+from .keypool import KeyPool, load_keys
 from .utils import dumps, is_openai_done_frame, loads
 from . import prettylog as pl
 
@@ -63,7 +72,7 @@ async def _quiet_cleanup(fn, *args, what: str = "cleanup", rid: str = "") -> Non
         log.debug("req=%s %s failed: %s", rid, what, e)
 
 
-def _enforce_default_model(body: Optional[bytes]) -> Optional[bytes]:
+def _enforce_default_model(body: Optional[bytes], provider: str = "openrouter") -> Optional[bytes]:
     """Authoritative provider/model override.
 
     Every outgoing upstream payload passes through here. When
@@ -84,7 +93,13 @@ def _enforce_default_model(body: Optional[bytes]) -> Optional[bytes]:
         return body
     if "model" not in parsed:
         return body
-    parsed["model"] = get_default_model()
+    # Get the default model for the specific provider
+    if provider == "huggingface":
+        parsed["model"] = HF_MODEL
+    elif provider == "nvidia":
+        parsed["model"] = NV_MODEL
+    else:
+        parsed["model"] = OPENROUTER_MODEL
     return dumps(parsed)
 
 
@@ -410,7 +425,23 @@ class ProxyCore:
 
         # Single authoritative point that overrides any client-supplied model
         # with the active provider's hardcoded default.
-        body = _enforce_default_model(body)
+        body = _enforce_default_model(body, self.provider)
+
+        # Circuit breaker check — fail fast if upstream is known to be down
+        circuit_registry = get_circuit_registry()
+        if not await circuit_registry.can_execute(self.provider):
+            log.warning("req=%s circuit breaker OPEN for provider=%s — failing fast with 503", request_id, self.provider)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "message": f"Upstream provider '{self.provider}' is temporarily unavailable (circuit breaker open).",
+                        "type": "proxy_error",
+                        "code": 503,
+                    }
+                },
+                headers={"x-request-id": request_id},
+            )
 
         for attempt in range(MAX_RETRIES + 1):
             key, key_idx, is_healthy = self.pool.next_key()
@@ -609,8 +640,10 @@ class ProxyCore:
 
                     if status >= 400:
                         await self.pool.mark_error(key_idx, status)
+                        await circuit_registry.record_failure(self.provider, status)
                     else:
                         await self.pool.mark_success(key_idx, latency_ms)
+                        await circuit_registry.record_success(self.provider)
 
                     out_headers = {
                         k: v
@@ -736,7 +769,7 @@ class ProxyCore:
         await self._free_sem.acquire()
         await self.pool.acquire(key_idx)
         # Authoritative model override at the boundary to upstream.
-        body = _enforce_default_model(body)
+        body = _enforce_default_model(body, self.provider)
         req = self.client.build_request(method, url, headers=headers, content=body)
         try:
             upstream = await self.client.send(req, stream=True)
@@ -776,6 +809,7 @@ class ProxyCore:
                 and _is_agentic_harness_gate(status, data)
             ):
                 await self.pool.mark_error(key_idx, status)
+                await circuit_registry.record_failure(self.provider, status)
             try:
                 error_text = data.decode("utf-8", errors="replace")
                 try:
@@ -994,6 +1028,8 @@ class ProxyCore:
                 log.warning("req=%s stream mid-body error: %s", request_id, e)
                 try:
                     await self.pool.mark_error(key_idx, 500)
+                    from .circuit import get_circuit_registry
+                    await get_circuit_registry().record_failure(self.provider, 500)
                 except Exception:
                     pass
             finally:
@@ -1063,6 +1099,11 @@ class ProxyCore:
                         key_idx, (time.perf_counter() - t0) * 1000,
                         what="mark_success", rid=request_id,
                     )
+                    from .circuit import get_circuit_registry
+                    await get_circuit_registry().record_success(self.provider)
+                else:
+                    from .circuit import get_circuit_registry
+                    await get_circuit_registry().record_failure(self.provider, 599)
 
                 # logging-only lifecycle completion
                 _tr = pl.trace(request_id)
@@ -1107,10 +1148,11 @@ class ProxyCore:
         """
         assert self.client is not None
         t0 = time.perf_counter()
+        circuit_registry = get_circuit_registry()
         await self._free_sem.acquire()
         await self.pool.acquire(key_idx)
         # Authoritative model override at the boundary to upstream.
-        body = _enforce_default_model(body)
+        body = _enforce_default_model(body, self.provider)
         req = self.client.build_request(method, url, headers=headers, content=body)
         try:
             upstream = await self.client.send(req, stream=True)
@@ -1136,6 +1178,7 @@ class ProxyCore:
         status = upstream.status_code
         if status in RETRY_STATUSES or status >= 400:
             await self.pool.mark_error(key_idx, status)
+            await circuit_registry.record_failure(self.provider, status)
             data = await upstream.aread()
             await upstream.aclose()
             await self.pool.release(key_idx)
@@ -1214,6 +1257,7 @@ class ProxyCore:
                             err_status = _KIND_TO_STATUS.get(frame_error["kind"], 502)
                             try:
                                 await self.pool.mark_error(key_idx, err_status)
+                                await circuit_registry.record_failure(self.provider, err_status)
                             except Exception:
                                 pass
                             # Do NOT yield the error frame — terminate the stream
@@ -1239,6 +1283,7 @@ class ProxyCore:
                 )
                 try:
                     await self.pool.mark_error(key_idx, 599)
+                    await circuit_registry.record_failure(self.provider, 599)
                 except Exception:
                     pass
             except asyncio.CancelledError:
@@ -1252,6 +1297,8 @@ class ProxyCore:
                 log.warning("req=%s stream mid-body error: %s", request_id, e)
                 try:
                     await self.pool.mark_error(key_idx, 500)
+                    from .circuit import get_circuit_registry
+                    await get_circuit_registry().record_failure(self.provider, 500)
                 except Exception:
                     pass
             finally:
@@ -1261,6 +1308,11 @@ class ProxyCore:
                         key_idx, (time.perf_counter() - t0) * 1000,
                         what="mark_success", rid=request_id,
                     )
+                    from .circuit import get_circuit_registry
+                    await get_circuit_registry().record_success(self.provider)
+                else:
+                    from .circuit import get_circuit_registry
+                    await get_circuit_registry().record_failure(self.provider, 599)
 
                 # logging-only lifecycle completion
                 _tr = pl.trace(request_id)

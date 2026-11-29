@@ -453,6 +453,25 @@ STICKY_MAX_USES: int = _env_int("ATLAS_PROXY_STICKY_MAX_USES", 18)
 
 
 # ---------------------------------------------------------------------------
+# Circuit breaker — fail fast when upstream is down
+# ---------------------------------------------------------------------------
+CB_FAILURE_THRESHOLD: int = _env_int("ATLAS_CB_FAILURE_THRESHOLD", 10)
+"""Number of failures in the sliding window before tripping the circuit."""
+
+CB_WINDOW_SECONDS: float = _env_float("ATLAS_CB_WINDOW_SECONDS", 60.0)
+"""Sliding window size for failure counting (seconds)."""
+
+CB_RECOVERY_TIMEOUT: float = _env_float("ATLAS_CB_RECOVERY_TIMEOUT", 30.0)
+"""Time in OPEN state before transitioning to HALF_OPEN (seconds)."""
+
+CB_HALF_OPEN_REQUESTS: int = _env_int("ATLAS_CB_HALF_OPEN_REQUESTS", 3)
+"""Successful requests needed in HALF_OPEN to close the circuit."""
+
+CB_EXCLUDED_STATUSES: frozenset[int] = frozenset({400, 401, 403, 404, 422})
+"""HTTP statuses that do NOT count as failures (client errors, not upstream outages)."""
+
+
+# ---------------------------------------------------------------------------
 # Context window safety — proactive truncation before upstream 400s
 # ---------------------------------------------------------------------------
 MAX_INPUT_TOKENS: int = _env_int(
@@ -588,6 +607,19 @@ LOG_REQUEST_ID: bool = _env_bool("LOG_REQUEST_ID", True)
 # strip:  drop both from assistant messages
 # passthrough: leave messages untouched
 REASONING_MODE: str = _env("ATLAS_REASONING_MODE", "dedupe")
+
+
+# ---------------------------------------------------------------------------
+# Per-request override features
+# ---------------------------------------------------------------------------
+PER_REQUEST_PROVIDER_ENABLED: bool = _env_bool("ATLAS_PER_REQUEST_PROVIDER_ENABLED", False)
+"""When True, clients can override the active provider per request via
+the `X-Atlas-Provider` header (values: openrouter, huggingface, nvidia)."""
+
+PER_REQUEST_MODEL_ENABLED: bool = _env_bool("ATLAS_PER_REQUEST_MODEL_ENABLED", False)
+"""When True, clients can override the default model per request via
+the `X-Atlas-Model` header. Only honored when PER_REQUEST_PROVIDER_ENABLED
+is also True or the provider matches the active provider."""
 
 
 # ---------------------------------------------------------------------------
@@ -829,6 +861,9 @@ __all__ = [
     "MAX_RETRIES", "RETRY_STATUSES", "STREAM_FIRST_BYTE_TIMEOUT",
     "PROXY_KEEPALIVE_SECONDS", "FREE_MODEL_MAX_CONCURRENT",
     "MAX_CONCURRENT_PER_KEY", "STICKY_MAX_USES",
+    # Circuit breaker
+    "CB_FAILURE_THRESHOLD", "CB_WINDOW_SECONDS", "CB_RECOVERY_TIMEOUT",
+    "CB_HALF_OPEN_REQUESTS", "CB_EXCLUDED_STATUSES",
     # Context window safety
         "MAX_INPUT_TOKENS", "MAX_TOKEN_TRIM_KEEP_SYSTEM", "MODEL_CONTEXT_WINDOW",
     # Response size cap
@@ -838,6 +873,8 @@ __all__ = [
     "SYSTEM_PROMPT_REINFORCEMENT_ENABLED", "SYSTEM_PROMPT_STRIP_HARNESS",
     "SYSTEM_PROMPT_KEEP_DEVELOPER", "SYSTEM_PROMPT_KEEP_MIDSYSTEM",
     "reload_system_prompt_override",
+    # Per-request override features
+    "PER_REQUEST_PROVIDER_ENABLED", "PER_REQUEST_MODEL_ENABLED",
     # CORS
     "CORS_ORIGINS",
     # Debug / upstream

@@ -23,7 +23,11 @@ from .config import (
     get_default_model,
     get_logger,
     provider_is_openai_compatible,
+    PER_REQUEST_PROVIDER_ENABLED,
+    PER_REQUEST_MODEL_ENABLED,
+    get_provider_config,
 )
+from .circuit import get_circuit_registry
 from .proxy import ProxyCore
 from .translation import (
     prepare_chat_body,
@@ -73,6 +77,51 @@ def _openrouter_attribution_headers(request: Request, model: str = "") -> Dict[s
         headers["HTTP-Referer"] = _RECOGNIZED_HARNESS_REFERER
 
     return headers
+
+
+# ---------------------------------------------------------------------------
+# Per-request provider/model override
+# ---------------------------------------------------------------------------
+VALID_PROVIDERS = frozenset({"openrouter", "huggingface", "nvidia"})
+
+
+def _resolve_per_request_provider_model(request: Request) -> tuple[str | None, str | None]:
+    """Extract per-request provider and model from headers if enabled.
+
+    Returns (provider, model) where each may be None if not specified or not allowed.
+    """
+    provider = None
+    model = None
+
+    if PER_REQUEST_PROVIDER_ENABLED:
+        hdr_provider = request.headers.get("x-atlas-provider")
+        if hdr_provider:
+            hdr_provider = hdr_provider.strip().lower()
+            if hdr_provider in VALID_PROVIDERS:
+                provider = hdr_provider
+            else:
+                log.warning("req=%s invalid X-Atlas-Provider: %s", request_id(request), hdr_provider)
+
+    if PER_REQUEST_MODEL_ENABLED:
+        hdr_model = request.headers.get("x-atlas-model")
+        if hdr_model:
+            hdr_model = hdr_model.strip()
+            if hdr_model:
+                model = hdr_model
+
+    return provider, model
+
+
+def _get_provider_urls(provider: str) -> tuple[str, str]:
+    """Return (chat_url, messages_url) for a provider."""
+    config = get_provider_config(provider)
+    return config.chat_url, config.models_url
+
+
+def _get_provider_default_model(provider: str) -> str:
+    """Return the default model for a provider."""
+    config = get_provider_config(provider)
+    return config.default_model
 
 
 # ---------------------------------------------------------------------------
@@ -334,16 +383,17 @@ def _is_duplicate_reasoning_error(resp: Response) -> bool:
 
 
 # Set by main.py during lifespan startup
-proxy: Optional[ProxyCore] = None
+proxies: dict[str, ProxyCore] = {}
 
 
 @router.get("/")
 async def root() -> Dict[str, Any]:
-    assert proxy is not None
+    total_keys = sum(p.pool.stats()["total"] for p in proxies.values())
+    healthy_keys = sum(p.pool.stats()["healthy"] for p in proxies.values())
     return {
         "service": "OpenRouter Translation Proxy",
         "version": "1.1.0",
-        "provider": PROVIDER,
+        "providers": {name: p.provider for name, p in proxies.items()},
         "default_model": get_default_model(),
         "force_default_model": get_force_default_model(),
         "endpoints": [
@@ -353,41 +403,63 @@ async def root() -> Dict[str, Any]:
             "GET  /health",
             "GET  /health/keys",
         ],
-        "keys_loaded": proxy.pool.stats()["total"],
+        "keys_loaded": total_keys,
+        "keys_healthy": healthy_keys,
     }
 
 
 @router.get("/health")
 async def health() -> Dict[str, Any]:
-    assert proxy is not None
+    total_keys = sum(p.pool.stats()["total"] for p in proxies.values())
+    healthy_keys = sum(p.pool.stats()["healthy"] for p in proxies.values())
     return {
-        "status": "ok",
-        "keys": proxy.pool.stats(),
+        "status": "ok" if healthy_keys > 0 else "degraded",
+        "keys": {"total": total_keys, "healthy": healthy_keys},
+        "providers": {
+            name: p.pool.stats() for name, p in proxies.items()
+        },
         "listen": f"{LISTEN_HOST}:{LISTEN_PORT}",
     }
 
 
 @router.get("/health/keys")
 async def health_keys() -> Dict[str, Any]:
-    """Detailed per-key statistics (no secret material)."""
-    assert proxy is not None
+    """Detailed per-key statistics (no secret material) for all providers."""
     return {
         "status": "ok",
-        "summary": proxy.pool.stats(),
-        "keys": proxy.pool.detailed_stats(),
+        "providers": {
+            name: {
+                "summary": p.pool.stats(),
+                "keys": p.pool.detailed_stats(),
+            }
+            for name, p in proxies.items()
+        },
     }
 
 
 @router.get("/stats")
 async def stats() -> Dict[str, Any]:
     """Legacy /stats endpoint for atlas CLI compatibility."""
-    assert proxy is not None
-    stats = proxy.pool.stats()
+    total_keys = sum(p.pool.stats()["total"] for p in proxies.values())
+    healthy_keys = sum(p.pool.stats()["healthy"] for p in proxies.values())
+    cooling_keys = sum(p.pool.stats()["cooling"] for p in proxies.values())
+    suspended_keys = sum(p.pool.stats()["suspended"] for p in proxies.values())
     return {
-        "total_keys": stats["total"],
-        "healthy_keys": stats["healthy"],
-        "cooling_keys": stats["cooling"],
-        "suspended_keys": stats["suspended"],
+        "total_keys": total_keys,
+        "healthy_keys": healthy_keys,
+        "cooling_keys": cooling_keys,
+        "suspended_keys": suspended_keys,
+    }
+
+
+@router.get("/health/circuit")
+async def health_circuit() -> Dict[str, Any]:
+    """Circuit breaker status for all providers."""
+    registry = get_circuit_registry()
+    stats = await registry.get_all_stats()
+    return {
+        "status": "ok",
+        "circuit_breakers": stats,
     }
 
 
@@ -465,12 +537,12 @@ async def models(request: Request) -> Response:
 
 
 
+
 @router.post("/v1/responses")
 async def responses_api(request: Request) -> Response:
     """OpenAI Responses API endpoint - translates chat/completions SSE into
     proper Responses API SSE events (response.created / output_item /
     content_part / output_text.delta / .done / response.completed)."""
-    assert proxy is not None
     rid = request_id(request)
     try:
         body = loads(await request.body())
@@ -675,6 +747,30 @@ async def responses_api(request: Request) -> Response:
     # converts custom/freeform tools into OpenAI function tools.
     original_custom_tools = _atlas_custom_tool_map(body.get("tools"))
 
+    # Per-request provider/model override
+    override_provider, override_model = _resolve_per_request_provider_model(request)
+    if override_provider:
+        core = proxies.get(override_provider)
+        if not core:
+            return JSONResponse(
+                {"error": {"message": f"Provider '{override_provider}' not available (no keys)", "type": "invalid_request_error"}},
+                status_code=503,
+                headers={"x-request-id": rid},
+            )
+        chat_url, _ = _get_provider_urls(override_provider)
+        default_model = override_model or _get_provider_default_model(override_provider)
+    else:
+        # Default to openrouter if available, else first available
+        core = proxies.get("openrouter") or next(iter(proxies.values()), None)
+        if not core:
+            return JSONResponse(
+                {"error": {"message": "No providers available (no keys loaded)", "type": "invalid_request_error"}},
+                status_code=503,
+                headers={"x-request-id": rid},
+            )
+        chat_url = get_chat_url()
+        default_model = get_default_model()
+
     _harness = detect_harness(dict(request.headers))
     body = prepare_chat_body(body, harness=_harness)
     stream = bool(body.get("stream", False))
@@ -684,9 +780,9 @@ async def responses_api(request: Request) -> Response:
     tr = pl.trace(rid)
     tr.start("openai", body.get("model"), "responses", stream)
 
-    resp = await proxy.forward(
+    resp = await core.forward(
         "POST",
-        get_chat_url(),
+        chat_url,
         body=payload,
         extra_headers=_openrouter_attribution_headers(request, body.get("model", "")),
         stream=stream,
@@ -971,10 +1067,10 @@ async def responses_api(request: Request) -> Response:
 
 
 
+
 @router.post("/v1/chat/completions")
 @router.post("/chat/completions")
 async def chat_completions(request: Request) -> Response:
-    assert proxy is not None
     rid = request_id(request)
     try:
         body = loads(await request.body())
@@ -1002,6 +1098,30 @@ async def chat_completions(request: Request) -> Response:
             headers={"x-request-id": rid},
         )
 
+    # Per-request provider/model override
+    override_provider, override_model = _resolve_per_request_provider_model(request)
+    if override_provider:
+        core = proxies.get(override_provider)
+        if not core:
+            return JSONResponse(
+                {"error": {"message": f"Provider '{override_provider}' not available (no keys)", "type": "invalid_request_error"}},
+                status_code=503,
+                headers={"x-request-id": rid},
+            )
+        chat_url, _ = _get_provider_urls(override_provider)
+        default_model = override_model or _get_provider_default_model(override_provider)
+    else:
+        # Default to openrouter if available, else first available
+        core = proxies.get("openrouter") or next(iter(proxies.values()), None)
+        if not core:
+            return JSONResponse(
+                {"error": {"message": "No providers available (no keys loaded)", "type": "invalid_request_error"}},
+                status_code=503,
+                headers={"x-request-id": rid},
+            )
+        chat_url = get_chat_url()
+        default_model = get_default_model()
+
     # Keep a deep copy for the self-healing retry path below
     _original_body = loads(dumps(body))
     _harness = detect_harness(dict(request.headers))
@@ -1014,9 +1134,9 @@ async def chat_completions(request: Request) -> Response:
     tr = pl.trace(rid)  # logging-only lifecycle trace
     tr.start("openai", body.get("model"), "chat/completions", stream)
 
-    resp = await proxy.forward(
+    resp = await core.forward(
         "POST",
-        get_chat_url(),
+        chat_url,
         body=payload,
         extra_headers=_openrouter_attribution_headers(request, body.get("model", "")),
         stream=stream,
@@ -1031,13 +1151,13 @@ async def chat_completions(request: Request) -> Response:
         and resp.status_code == 400
         and _is_duplicate_reasoning_error(resp)
     ):
-        _model = body.get("model", "") or get_default_model()
+        _model = body.get("model", "") or default_model
         _cache_reasoning_mode(_model, "strip")
         body = prepare_chat_body(_original_body, reasoning_mode="strip", harness=_harness)
         payload = dumps(body)
-        resp = await proxy.forward(
+        resp = await core.forward(
             "POST",
-            get_chat_url(),
+            chat_url,
             body=payload,
             extra_headers=_openrouter_attribution_headers(request, body.get("model", "")),
             stream=stream,
@@ -1045,10 +1165,10 @@ async def chat_completions(request: Request) -> Response:
         )
     return resp
 
+
 @router.post("/v1/messages")
 @router.post("/messages")
 async def messages(request: Request) -> Response:
-    assert proxy is not None
     rid = request_id(request)
     try:
         body = loads(await request.body())
@@ -1076,11 +1196,38 @@ async def messages(request: Request) -> Response:
             headers={"x-request-id": rid},
         )
 
+    # Per-request provider/model override
+    override_provider, override_model = _resolve_per_request_provider_model(request)
+    if override_provider:
+        core = proxies.get(override_provider)
+        if not core:
+            return JSONResponse(
+                {"error": {"message": f"Provider '{override_provider}' not available (no keys)", "type": "invalid_request_error"}},
+                status_code=503,
+                headers={"x-request-id": rid},
+            )
+        chat_url, messages_url = _get_provider_urls(override_provider)
+        default_model = override_model or _get_provider_default_model(override_provider)
+        is_openai_compat = provider_is_openai_compatible(override_provider)
+    else:
+        # Default to openrouter if available, else first available
+        core = proxies.get("openrouter") or next(iter(proxies.values()), None)
+        if not core:
+            return JSONResponse(
+                {"error": {"message": "No providers available (no keys loaded)", "type": "invalid_request_error"}},
+                status_code=503,
+                headers={"x-request-id": rid},
+            )
+        chat_url = get_chat_url()
+        messages_url = get_messages_url()
+        default_model = get_default_model()
+        is_openai_compat = provider_is_openai_compatible()
+
     # Keep a deep copy for the self-healing retry path below
     _original_body = loads(dumps(body))
     _harness = detect_harness(dict(request.headers))
-    body = prepare_messages_body(body, harness=_harness) if not provider_is_openai_compatible() else prepare_chat_body(body, harness=_harness)
-    _is_messages_endpoint = not provider_is_openai_compatible()
+    body = prepare_messages_body(body, harness=_harness) if not is_openai_compat else prepare_chat_body(body, harness=_harness)
+    _is_messages_endpoint = not is_openai_compat
     stream = bool(body.get("stream", False))
     payload = dumps(body)
 
@@ -1097,8 +1244,8 @@ async def messages(request: Request) -> Response:
     if "anthropic-beta" in request.headers:
         extra["anthropic-beta"] = request.headers["anthropic-beta"]
 
-    upstream_url = get_chat_url() if provider_is_openai_compatible() else get_messages_url()
-    resp = await proxy.forward(
+    upstream_url = chat_url if is_openai_compat else messages_url
+    resp = await core.forward(
         "POST",
         upstream_url,
         body=payload,
@@ -1115,14 +1262,14 @@ async def messages(request: Request) -> Response:
         and resp.status_code == 400
         and _is_duplicate_reasoning_error(resp)
     ):
-        _model = body.get("model", "") or get_default_model()
+        _model = body.get("model", "") or default_model
         _cache_reasoning_mode(_model, "strip")
         if _is_messages_endpoint:
             body = prepare_messages_body(_original_body, reasoning_mode="strip", harness=_harness)
         else:
             body = prepare_chat_body(_original_body, reasoning_mode="strip", harness=_harness)
         payload = dumps(body)
-        resp = await proxy.forward(
+        resp = await core.forward(
             "POST",
             upstream_url,
             body=payload,
@@ -1133,7 +1280,7 @@ async def messages(request: Request) -> Response:
 
     # HF provider: convert OpenAI response → Anthropic /messages shape
     # HF/NVIDIA: convert OpenAI response → Anthropic /messages shape
-    if provider_is_openai_compatible():
+    if is_openai_compat:
         if (
             not stream
             and isinstance(resp, Response)
@@ -1304,6 +1451,7 @@ async def _stream_openai_to_anthropic(rid: str, upstream_url: str, payload: byte
     )
 
 
+
 def _sse_event(event: str, data: dict) -> bytes:
     raw = dumps(data)
     if isinstance(raw, (bytes, bytearray)):
@@ -1337,5 +1485,3 @@ def _dump_payload(rid: str, tag: str, body: Any) -> str:
     except Exception:
         return ""
     return path
-
-
