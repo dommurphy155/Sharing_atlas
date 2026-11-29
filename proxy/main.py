@@ -43,6 +43,7 @@ from .config import (
 )
 from .keypool import KeyPool, load_keys
 from .proxy import ProxyCore
+from .health import KeyProber
 from . import prettylog as _prettylog
 
 # Cross-platform console encoding: configure streams before logging handlers attach.
@@ -150,9 +151,29 @@ async def lifespan(app: FastAPI):
     # Harness routing config hot-reload (data/proxy_data/harness_config.json)
     reload_tasks.append(asyncio.create_task(_reload_harness_routing_periodically()))
 
+    # Key health prober (disabled by default; ATLAS_HEALTH_PROBE_ENABLED=1)
+    probers: dict[str, KeyProber] = {}
+    for provider_name, core in proxies.items():
+        # Provider-specific probe URL — get_models_url() resolves the active
+        # provider only, so pull it from the provider config instead.
+        probe_url = get_provider_config(provider_name).models_url
+        if core.client is None:
+            log.warning("Skipping health prober for %s — client not started", provider_name)
+            continue
+        prober = KeyProber(
+            provider_name,
+            probe_url,
+            core.client,
+        )
+        probers[provider_name] = prober
+        await prober.start()
+    routes.probers = probers
+
     routes.proxies = proxies
     yield
 
+    for prober in probers.values():
+        await prober.stop()
     for task in reload_tasks:
         task.cancel()
     for core in proxies.values():

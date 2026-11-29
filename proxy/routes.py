@@ -419,6 +419,8 @@ def _is_duplicate_reasoning_error(resp: Response) -> bool:
 
 # Set by main.py during lifespan startup
 proxies: dict[str, ProxyCore] = {}
+# Set by main.py during lifespan startup (Feature #4: key health probers)
+probers: dict[str, Any] = {}
 
 
 @router.get("/")
@@ -531,6 +533,15 @@ async def health_affinity() -> Dict[str, Any]:
             }
             for name, p in proxies.items()
         },
+    }
+
+
+@router.get("/health/probe")
+async def health_probe() -> Dict[str, Any]:
+    """Key health probe status for all providers (Feature #4)."""
+    return {
+        "status": "ok",
+        "probers": {name: p.get_stats() for name, p in probers.items()},
     }
 
 
