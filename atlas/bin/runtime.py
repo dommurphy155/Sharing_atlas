@@ -49,6 +49,38 @@ RuntimeMode = Literal["systemd", "systemd-user", "tmux", "nohup", "manual",
 # Tmux-equivalent binaries (tmux itself + native Windows clones).
 TMUX_BINARIES = ("tmux", "psmux", "tmuxw", "lumux", "qscn", "wmux")
 
+# Unit the runtime installs and supervises. DetectEnv() needs the name to tell
+# "systemd --user works here" from "systemd --user would work if a unit were
+# installed", which are different facts on a box with a healthy user bus.
+SERVICE_NAME = "atlas-proxy.service"
+
+
+def _user_unit_loaded(systemctl_bin: str, service_name: str) -> bool:
+    """True when a unit file for *service_name* exists in the user-systemd tree.
+
+    Uses ``list-unit-files`` — which reports zero rows for an unknown unit —
+    rather than ``is-active``, because is-active answers "inactive" (rc=4) for
+    a unit that merely is stopped and for a unit that does not exist at all.
+    That ambiguity is what let detect_env() report a working systemd-user
+    supervisor on hosts where the unit was never installed.
+    """
+    try:
+        p = subprocess.run(
+            [systemctl_bin, "--user", "list-unit-files", service_name],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    if p.returncode != 0:
+        return False
+    for line in p.stdout.splitlines():
+        s = line.strip()
+        if not s or s.startswith("UNIT FILE") or "unit files listed" in s:
+            continue
+        if s.split()[0] == service_name:
+            return True
+    return False
+
 
 @dataclass
 class RuntimeEnv:
@@ -153,8 +185,13 @@ def _find_tmux() -> str | None:
     return None
 
 
-def detect_env() -> RuntimeEnv:
-    """Snapshot of the current host — pure, no side effects, no I/O."""
+def detect_env(service_name: str = SERVICE_NAME) -> RuntimeEnv:
+    """Snapshot of the current host — pure, no side effects, no I/O.
+
+    *service_name* decides whether "systemd -- user" is really usable: a box can
+    have a healthy user bus while the unit was never installed, and a runtime
+    that names that supervisor would report a service that is not there.
+    """
     os_name = detect_os()
     is_root = False
     try:
@@ -176,10 +213,19 @@ def detect_env() -> RuntimeEnv:
         and Path("/proc/1/comm").read_text().strip() == "systemd"
 
     # Per-user systemd: needs XDG_RUNTIME_DIR=/run/user/<uid> + systemctl --user
-    # reachable. loginctl is a useful proxy for "is there a login session".
+    # reachable, AND the unit actually installed. loginctl is a proxy for "is
+    # there a login session".
+    #
+    # The old probe ran `systemctl --user is-active <unit>` and only required
+    # that the call not fail with "Failed to connect to bus". But is-active
+    # returns rc=4 / "inactive" for a unit that does not exist, exactly as it
+    # does for a unit that exists and is stopped — so a box with a healthy user
+    # bus and no unit reported has_user_systemd=True, and the dashboard's
+    # System page named a supervisor for a service never installed.
     has_user_systemd = False
     has_loginctl = shutil.which("loginctl") is not None
-    if os_name == "linux" and has_systemctl and not is_root:
+    systemctl_bin = shutil.which("systemctl")
+    if os_name == "linux" and systemctl_bin:
         xdg = os.environ.get("XDG_RUNTIME_DIR", "")
         if not xdg:
             try:
@@ -187,11 +233,13 @@ def detect_env() -> RuntimeEnv:
             except AttributeError:
                 xdg = ""
         if xdg and Path(xdg).is_dir():
-            r = _run_quiet(["systemctl", "--user", "is-active", "atlas-proxy.service"])
-            # Don't require the service to exist; just require the call to not
-            # fail with "Failed to connect to bus".
+            # Reachable user bus at all?
+            r = _run_quiet(["systemctl", "--user", "is-active", service_name])
             if r and "Failed to connect" not in (r.stderr or ""):
-                has_user_systemd = True
+                # And the unit is loaded — this separates "systemd-user works"
+                # from "systemd-user would work if a unit existed".
+                if _user_unit_loaded(systemctl_bin, service_name):
+                    has_user_systemd = True
 
     tmux_bin = _find_tmux()
     # macOS launchd (native auto-start / supervisor).
@@ -420,6 +468,12 @@ class SystemdUserRuntime:
         unit_dir = Path.home() / ".config" / "systemd" / "user"
         unit_path = unit_dir / self.service_name
 
+        # Feature flags the proxy needs but that .env does not carry.
+        # The proxy's own defaults are off (PER_REQUEST_PROVIDER_ENABLED
+        # defaults to False), so a unit without these lines silently disables
+        # per-request provider/model overrides: no error, no warning — the
+        # feature is simply gone after the first supervised start. Keep them
+        # here rather than relying on the operator's shell environment.
         unit = f"""[Unit]
 Description=Atlas Proxy
 After=network-online.target
@@ -431,6 +485,8 @@ ExecStart={self.venv_py} -m proxy.main
 Restart=on-failure
 RestartSec=5
 EnvironmentFile=-{self.repo_root / ".env"}
+Environment=ATLAS_PER_REQUEST_PROVIDER_ENABLED=1
+Environment=ATLAS_PER_REQUEST_MODEL_ENABLED=1
 
 [Install]
 WantedBy=default.target
@@ -1217,7 +1273,7 @@ def install_runtime(repo_root: Path, venv_py: Path,
       6. If every candidate fails: persist ``manual`` and return success
          so the installer itself never fails on a runtime problem.
     """
-    env = detect_env()
+    env = detect_env(service_name)
     candidates = _candidate_modes(env)
 
     def _emit(msg: str) -> None:
@@ -1443,7 +1499,7 @@ def get_runtime(repo_root: Path, venv_py: Path, service_name: str) -> Runtime:
     stuck trying to use a runtime that no longer exists.
     """
     persisted = load_runtime_choice(repo_root)
-    env = detect_env()
+    env = detect_env(service_name)
 
     # Windows uses the repo-scoped direct-process runtime.
     if env.os == "windows":

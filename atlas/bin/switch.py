@@ -33,12 +33,17 @@ if TYPE_CHECKING:
 def _find_repo_root() -> Path:
     """Walk up from this file to find the proxy repo, like atlas CLI does.
 
-    Falls back to the hardcoded dev path so behaviour on a developer's
-    box where the symlink chain doesn't reach the repo still works.
-    Without this fallback the previous hardcoded `/root/atlas_proxy`
-    leaked into any clone (e.g. `~/Atlas` on a test box) and the
-    `.cache` directory was created in the WRONG repo — then permissions
-    denied when the test user tried to write into the dev box's path.
+    Falls back to candidate locations that are checked for real, instead of a
+    hardcoded `/root/atlas_proxy`. That old fallback was itself the bug it was
+    written to fix: invoking switch.py from a clone that does not sit above this
+    file (a copied tree, a symlinked entry point, a source install) silently
+    pointed every derived path — .cache, runtime_provider.json — at a path that
+    may not exist on this host, which is exactly how a `.cache` ended up in the
+    wrong repo and the wrong user's permissions tripped.
+
+    Order: walk up from this file, then the cwd, then the standard install
+    locations, then raise. Raising is correct: guessing a repo root writes into
+    the wrong tree, and a caller has no way to notice.
     """
     here = Path(__file__).resolve().parent  # atlas/bin
     candidate = here.parent.parent            # repo root
@@ -47,7 +52,22 @@ def _find_repo_root() -> Path:
     cwd = Path.cwd().resolve()
     if (cwd / "proxy" / "main.py").is_file():
         return cwd
-    return Path("/root/atlas_proxy")
+    # Standard install locations, verified rather than assumed.
+    home = Path.home()
+    for cand in (
+        home / "atlas",
+        home / "Projects" / "Sharing_atlas",
+        home / "Projects" / "atlas",
+        Path("/srv/atlas"),
+        Path("/opt/atlas"),
+    ):
+        if (cand / "proxy" / "main.py").is_file():
+            return cand
+    raise RuntimeError(
+        "Could not locate the Atlas repo. Expected proxy/main.py above this "
+        f"file ({candidate}) or in the cwd ({cwd}); none of the standard "
+        f"install locations matched either. Run from the repo root."
+    )
 
 
 REPO_ROOT = _find_repo_root()

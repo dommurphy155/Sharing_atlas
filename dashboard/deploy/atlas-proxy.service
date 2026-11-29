@@ -1,0 +1,49 @@
+[Unit]
+Description=Atlas Proxy (LLM translation proxy)
+After=network-online.target
+
+# --- INSTALL PATHS -----------------------------------------------------------
+# Every path below is specific to this checkout. This unit is installed verbatim
+# by the runtime layer (atlas/bin/runtime.py -> SystemdUserRuntime.install(),
+# which generates the same content with this repo's paths filled in), so the
+# two must stay in sync. The proxy had NO unit file at all before this: the
+# dashboard's Probe correctly reported it as "unmanaged", and `atlas restart`
+# fell through to a bare process.
+#
+# NOTE ON BINDING: the proxy deliberately listens on 0.0.0.0:8788 because the
+# client harnesses reach it over the LAN, and it is UNAUTHENTICATED — it hands
+# out pooled API keys. Any auto-start therefore widens the window in which that
+# port is open. If you do not need it running at boot, drop the WantedBy line
+# below and start it on demand instead.
+
+[Service]
+Type=simple
+WorkingDirectory=/home/x/Projects/Sharing_atlas
+ExecStart=/home/x/Projects/Sharing_atlas/.venv/bin/python -m proxy.main
+Restart=on-failure
+RestartSec=5
+EnvironmentFile=-/home/x/Projects/Sharing_atlas/.env
+
+# Feature flags that .env does not carry and the code defaults to OFF.
+# PER_REQUEST_PROVIDER_ENABLED / PER_REQUEST_MODEL_ENABLED gate the
+# X-Atlas-Provider / X-Atlas-Model headers. Without these two lines the proxy
+# runs but those headers are ignored — the feature disappears silently after
+# the first supervised start, with no error and no warning.
+Environment=ATLAS_PER_REQUEST_PROVIDER_ENABLED=1
+Environment=ATLAS_PER_REQUEST_MODEL_ENABLED=1
+
+# The proxy's startup shuffle rewrites the key file in place (see
+# proxy/main.py lifespan). It writes a sibling .tmp and os.replace()s it, so
+# the tree holding the key files must be writable — and the mode it creates
+# there is forced to 0600. Read-only here would make every boot fail with a
+# shuffle error.
+ReadWritePaths=/home/x/Projects/Sharing_atlas/data \
+               /home/x/Projects/Sharing_atlas/proxy/logs
+
+StandardOutput=append:/home/x/Projects/Sharing_atlas/data/dashboard.log
+StandardError=append:/home/x/Projects/Sharing_atlas/data/dashboard.log
+
+# User unit: default.target is the user-manager equivalent of boot. A
+# user service never reaches multi-user.target.
+[Install]
+WantedBy=default.target

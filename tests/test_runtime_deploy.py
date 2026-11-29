@@ -1,0 +1,210 @@
+"""Tests voor de runtime/repo-root/deploy-unit bugs die in deze sessie vielen.
+
+Elk geval is een bug die op deze box merkbaar was: de detection noemde een
+supervisor voor een unit die niet bestond, switch.py had een hardcoded
+/root-pad als laatste redmiddel, en de gegenereerde systemd-unit zou de
+per-request override stilletjes uitzetten.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "atlas"))
+
+from bin import runtime as rt  # noqa: E402
+
+
+class TestUserUnitLoaded:
+    """is-active antwoordt 'inactive' voor zowel gestopt als niet-bestaand."""
+
+    def _systemctl(self, stdout, returncode=0):
+        def _run(cmd, **kw):
+            return type("P", (), {"returncode": returncode, "stdout": stdout})()
+        return _run
+
+    def test_known_unit_is_detected(self):
+        out = "UNIT FILE STATE PRESET\natlas-proxy.service enabled enabled\n"
+        with patch.object(rt.subprocess, "run",
+                          self._systemctl(out)):
+            assert rt._user_unit_loaded("/usr/bin/systemctl", "atlas-proxy.service")
+
+    def test_unknown_unit_is_not_detected(self):
+        # Dit is de echte output voor een unit die NOOIT is geïnstalleerd.
+        out = "UNIT FILE STATE PRESET\n0 unit files listed.\n"
+        with patch.object(rt.subprocess, "run",
+                          self._systemctl(out)):
+            assert not rt._user_unit_loaded("/usr/bin/systemctl", "atlas-proxy.service")
+
+    def test_empty_output_is_not_detected(self):
+        with patch.object(rt.subprocess, "run", self._systemctl("")):
+            assert not rt._user_unit_loaded("/usr/bin/systemctl", "atlas-proxy.service")
+
+    def test_failed_call_is_not_detected(self):
+        with patch.object(rt.subprocess, "run",
+                          self._systemctl("boom", returncode=1)):
+            assert not rt._user_unit_loaded("/usr/bin/systemctl", "atlas-proxy.service")
+
+
+class TestSystemdDetectionHonesty:
+    """Een gezonde user bus maakt nog geen werkende systemd-user runtime."""
+
+    def _env(self, has_user_systemd):
+        return rt.RuntimeEnv(
+            os="linux", is_root=False, sudo_works=True, has_systemctl=True,
+            systemd_pid1=True, has_user_systemd=has_user_systemd,
+            has_loginctl=True, tmux_bin=None, has_nohup=True,
+        )
+
+    def test_missing_unit_makes_modes_fall_through_to_nohup(self):
+        with patch.object(rt, "detect_env",
+                          lambda *a, **k: self._env(has_user_systemd=False)), \
+             patch.object(rt, "_mode_usable", lambda *a, **k: False):
+            env = self._env(False)
+            modes = rt._candidate_modes(env)
+        assert "systemd-user" not in modes
+        assert "nohup" in modes
+
+    def test_present_unit_offers_systemd_user(self):
+        with patch.object(rt, "detect_env",
+                          lambda *a, **k: self._env(has_user_systemd=True)):
+            env = self._env(True)
+            assert rt._candidate_modes(env)[0] == "systemd-user"
+
+    def test_detect_env_accepts_the_service_name(self):
+        # De oude handtekek was detect_env(); zonder de naam kan de unit-check
+        # niet weten WELKE unit hij nodig heeft.
+        import inspect
+        assert "service_name" in inspect.signature(rt.detect_env).parameters
+
+    def test_default_service_name_matches_the_runtime(self):
+        env = rt.detect_env("nope-does-not-exist.service")
+        assert env.has_user_systemd is False
+
+
+class TestSwitchRepoRoot:
+    """Laatste redmiddel was /root/atlas_proxy — raden is erger dan falen."""
+
+    def test_hardcoded_root_path_is_gone(self):
+        src = (Path(rt.__file__).resolve().parents[2] / "atlas" / "bin" / "switch.py").read_text()
+        assert "/root/atlas_proxy" not in src.split('"""')[1], (
+            "the /root fallback that wrote into the wrong tree is back"
+        )
+
+    def test_no_path_means_an_error_not_a_wrong_repo(self):
+        from bin import switch
+        # Verwijder elke kandidaat: nu moet het RAISEN, niet gissen.
+        with patch.object(Path, "home", return_value=Path("/nonexistent-home")), \
+             patch.object(Path, "cwd", return_value=Path("/nonexistent-cwd")), \
+             patch.object(Path, "is_file", return_value=False):
+            with pytest.raises(RuntimeError):
+                switch._find_repo_root()
+
+    def test_real_repo_root_is_found(self):
+        from bin import switch
+        root = switch._find_repo_root()
+        assert (root / "proxy" / "main.py").is_file()
+
+
+class TestGeneratedUnitCarriesTheFeatureFlags:
+    """Een unit zonder de per-request flags zet feature #1 stil uit."""
+
+    def _unit_text(self) -> str:
+        from bin.runtime import SystemdUserRuntime
+        env = rt.detect_env("nope.service")
+        r = SystemdUserRuntime(env, Path("/fake/root"), "atlas-proxy.service",
+                               Path("/fake/.venv/bin/python"))
+        # Vang de unit op in plaats van te schrijven.
+        captured = {}
+        original = Path.write_text
+
+        def _capture(self, data, *a, **kw):
+            captured["text"] = data
+            return original(self, data, *a, **kw)
+
+        with patch.object(Path, "write_text", _capture), \
+             patch.object(Path, "mkdir", lambda *a, **k: None), \
+             patch.object(rt, "_run_quiet", lambda *a, **k: None):
+            r.install()
+        return captured.get("text", "")
+
+    def test_per_request_flags_are_in_the_unit(self):
+        text = self._unit_text()
+        assert "ATLAS_PER_REQUEST_PROVIDER_ENABLED=1" in text
+        assert "ATLAS_PER_REQUEST_MODEL_ENABLED=1" in text
+
+    def test_unit_still_reads_env_file_and_restarts(self):
+        text = self._unit_text()
+        assert "EnvironmentFile=-" in text
+        assert "Restart=on-failure" in text
+        assert "ExecStart=" in text
+
+
+class TestDeployUnits:
+    """Kontrollen op de meegeleverde unit-bestanden."""
+
+    # rt.__file__ is <repo>/atlas/bin/runtime.py -> repo root is three up.
+    REPO = Path(rt.__file__).resolve().parents[2]
+    DEPLOY = REPO / "dashboard" / "deploy"
+
+    @staticmethod
+    def _directives(name: str) -> list[str]:
+        """Alleen de actieve directives — comments mijn de buggeschiedenis.
+
+        Comments die de oude waarde noemen ("the old ProtectHome=read-only")
+        mogen blijven; ze zijn documentatie. Wat telt is wat systemd leest.
+        """
+        lines = []
+        for line in (TestDeployUnits.DEPLOY / name).read_text(
+                encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            lines.append(s.split("=", 1)[0] if "=" in s else s)
+        return lines
+
+    def test_no_hardcoded_foreign_root(self):
+        for name in ("atlas-proxy.service", "atlas-dashboard.service"):
+            text = (self.DEPLOY / name).read_text(encoding="utf-8")
+            for line in text.splitlines():
+                s = line.strip()
+                if s.startswith("#"):
+                    continue
+                assert "/root/atlas" not in s, f"{name} still points at /root/atlas: {s}"
+
+    def test_dashboard_unit_is_a_user_unit(self):
+        text = (self.DEPLOY / "atlas-dashboard.service").read_text(encoding="utf-8")
+        # multi-user.target is a SYSTEM target; a user service never reaches
+        # it, so `enable` succeeded while nothing started it at boot.
+        assert "WantedBy=default.target" in text
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                continue
+            assert "WantedBy=multi-user.target" not in s, s
+
+    def test_dashboard_unit_does_not_hide_the_repo_from_itself(self):
+        text = (self.DEPLOY / "atlas-dashboard.service").read_text(encoding="utf-8")
+        # ProtectHome=read-only is fine when the repo is /root/atlas; here the
+        # repo is under $HOME, so it breaks the venv exec (203/EXEC).
+        assert "ProtectHome=no" in text
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                continue
+            assert not s.startswith("ProtectHome=read-only"), s
+
+    def test_dashboard_unit_declares_no_new_privileges_once(self):
+        text = (self.DEPLOY / "atlas-dashboard.service").read_text(encoding="utf-8")
+        # It used to appear twice; the duplicate was meant to be RestrictSUIDSGID.
+        directives = self._directives("atlas-dashboard.service")
+        assert directives.count("NoNewPrivileges") == 1
+        assert "RestrictSUIDSGID" in directives
+
+    def test_proxy_unit_is_present_at_all(self):
+        # There was NO proxy unit: `atlas restart` fell through to a bare
+        # process and the dashboard correctly reported "unmanaged".
+        assert (self.DEPLOY / "atlas-proxy.service").is_file()

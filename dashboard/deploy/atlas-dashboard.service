@@ -6,17 +6,25 @@ Wants=network-online.target
 # restarts and must be reachable when the proxy is down (that is when you need
 # it most). It talks to the proxy over HTTP and reports it as unreachable.
 
+# --- INSTALL PATHS -----------------------------------------------------------
+# Every path below is specific to this checkout. This unit ships with the repo
+# and is installed verbatim, so the paths must match the install root. The
+# previous copy was written for a /root/atlas install and therefore failed on
+# any other root with 203/EXEC or "WorkingDirectory not found" — the failure is
+# loud at least, but it looked like a broken unit rather than a wrong path.
+# Adjust these if the repo is not at /home/x/Projects/Sharing_atlas.
+
 [Service]
 Type=simple
-WorkingDirectory=/root/atlas
-ExecStart=/root/atlas/.venv/bin/python -m dashboard.api.main
+WorkingDirectory=/home/x/Projects/Sharing_atlas
+ExecStart=/home/x/Projects/Sharing_atlas/.venv/bin/python -m dashboard.api.main
 Restart=always
 RestartSec=3
 
 # Bind to loopback: nginx is the only way in, TLS terminates there.
 # Set DASHBOARD_HOST=0.0.0.0 only for a trusted LAN, never for the internet.
 # DASHBOARD_PORT is read from .env (set via 'atlas dashboard change-port')
-EnvironmentFile=/root/atlas/.env
+EnvironmentFile=/home/x/Projects/Sharing_atlas/.env
 Environment=DASHBOARD_HOST=127.0.0.1
 Environment=DASHBOARD_ALLOWED_HOSTS=SERVER_HOST,localhost,127.0.0.1
 Environment=DASHBOARD_PUBLIC_TLS=1
@@ -25,7 +33,7 @@ Environment=DASHBOARD_PUBLIC_TLS=1
 # Environment=DASHBOARD_AUDIT_HMAC_KEY=your-32-byte-hex-key-here
 
 # --- Hardening --------------------------------------------------------------
-# No new privileges
+# No new privileges. (Declared once — it used to appear twice.)
 NoNewPrivileges=yes
 
 # Private /tmp — isolate from system temp
@@ -33,19 +41,29 @@ PrivateTmp=yes
 
 # Protect system directories
 ProtectSystem=strict
-# NOT ProtectHome=yes: the repo and venv live under /root, and hiding /root
-# makes exec fail with 203/EXEC. read-only still blocks writes there; the
-# writable paths are granted explicitly below.
-ProtectHome=read-only
+
+# ProtectHome=read-only is only safe when the repo lives under /root: on this
+# checkout the repo IS under $HOME, so read-only would make the venv exec fail
+# with 203/EXEC and would block every write into data/. The repo stays writable
+# and the protection is expressed as an explicit whitelist instead:
+#   ReadOnlyPaths below covers the code tree (settings must be changed via
+#   'atlas dashboard change-port', not by editing .env from a shell), and
+#   ReadWritePaths enumerates the two directories that are actually written.
+ProtectHome=no
 
 # Read-only paths (code)
-ReadOnlyPaths=/root/atlas
+ReadOnlyPaths=/home/x/Projects/Sharing_atlas
 
-# Writable only where needed
-ReadWritePaths=/root/atlas/data /root/atlas/proxy/logs
+# Writable only where needed: the dashboard's own DB + backups, and the logs
+# it appends to. The proxy's runtime state lives under data/ and is covered by
+# the same tree.
+ReadWritePaths=/home/x/Projects/Sharing_atlas/data \
+               /home/x/Projects/Sharing_atlas/proxy/logs
 
-# Drop capabilities we don't need
-CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID
+# Drop capabilities we don't need. The old list (DAC_OVERRIDE, SETGID, SETUID)
+# existed only to let it write into a /root tree that ProtectHome had just made
+# read-only — with ProtectHome=no that need is gone, so all of them go.
+CapabilityBoundingSet=
 AmbientCapabilities=
 
 # Restrict address families
@@ -55,15 +73,19 @@ RestrictAddressFamilies=AF_UNIX AF_INET
 SystemCallFilter=@system-service @clock @file-system @network-io @process-management @basic-io @memory @cpu-time
 SystemCallErrorNumber=EPERM
 
-# Restrict SUID/SGID
-NoNewPrivileges=yes
+# Restrict SUID/SGID (the correct directive; the old NoNewPrivileges repeat
+# looked like this but is already set above)
+RestrictSUIDSGID=yes
 
 # Memory / process limits
 LimitNOFILE=4096
 TasksMax=256
 
-StandardOutput=append:/root/atlas/data/dashboard.log
-StandardError=append:/root/atlas/data/dashboard.log
+StandardOutput=append:/home/x/Projects/Sharing_atlas/data/dashboard.log
+StandardError=append:/home/x/Projects/Sharing_atlas/data/dashboard.log
 
+# WantedBy=default.target: this is a *user* unit (systemctl --user), and
+# multi-user.target is a system target that a user service does not reach —
+# so `enable` succeeded while nothing ever started the service at boot.
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
