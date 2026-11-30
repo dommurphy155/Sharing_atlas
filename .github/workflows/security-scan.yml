@@ -25,6 +25,15 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Run secret scanner
-        run: |
-          python .github/scripts/scan_secrets.py --push
+      - name: Run secret scanner (changed files)
+        run: python .github/scripts/scan_secrets.py --push
+
+      # The changed-files scan above only guards what THIS PR touches, so a key
+      # that has been sitting in the repo since before the scan existed never
+      # fails anything. --full is the backstop: every tracked file, always.
+      #
+      # Entropy-only findings are excluded by kind (package-lock.json alone
+      # produces 86 of them), which is why this does not go red on a normal
+      # PR the way a naive whole-tree scan would.
+      - name: Run secret scanner (whole tree)
+        run: python .github/scripts/scan_secrets.py --full

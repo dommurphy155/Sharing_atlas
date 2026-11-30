@@ -63,7 +63,180 @@ def _scan_text(tmp_path, text):
     return scanner.scan_file(str(sample))
 
 
+class TestTheHolesThatWereOpen:
+    """Each of these passed clean before this round. The scanner printed a
+    confident 'No secrets or private paths detected' over every one of them.
+
+    They are grouped here because the lesson is the same each time: an
+    allowlist written for prose (so docs can *describe* a key) was also
+    swallowing real ones, and the only way that shows up is to feed the
+    scanner a key in the shape that shipped.
+    """
+
+    KEYFILE_NAMES = ("keys.txt", "hf_keys.txt", "nvda_keys.txt", "id_rsa")
+    DOC_EXTENSIONS = ("probe.md", "probe.env.example", "probe.sample",
+                      "probe.template")
+
+    def test_a_key_file_is_never_allowlisted_by_extension(self, tmp_path):
+        """*.txt is allowlisted for docs, and the key files are called
+        exactly that — so a force-added key file walked straight through."""
+        for name in self.KEYFILE_NAMES:
+            sample = tmp_path / name
+            sample.write_text("sk-or-v1-" + "ab12" * 9 + "\n",
+                              encoding="utf-8")
+            findings = scanner.scan_file(str(sample))
+            assert any(n == "OpenRouter API key" for n, _, _ in findings), (
+                f"{name}: a key file passed because of its extension"
+            )
+
+    def test_a_key_file_also_gets_the_generic_patterns(self, tmp_path):
+        """The extension allowlist must not silences the AMBIGUOUS patterns
+        either. A key file is the one place a `password = ...` line is most
+        certainly real, and it is exactly the file the allowlist would skip.
+
+        This is the assertion that stops `and not key_file` being removed
+        from doc_file: without it, key files keep the strong patterns and
+        silently lose the generic ones, which reads as "still protected" but
+        stops matching half the shapes.
+        """
+        sample = tmp_path / "keys.txt"
+        sample.write_text("password = hunter2hunter2hunter\n", encoding="utf-8")
+        findings = scanner.scan_file(str(sample))
+        assert any(n == "Password" for n, _, _ in findings), (
+            "a key file lost the generic patterns to the allowlist"
+        )
+
+    def test_a_key_in_a_documented_extension_is_still_flagged(self, tmp_path):
+        """The extension allowlist describes keys in prose; it must not stop
+        recognising one that IS a key."""
+        for name in self.DOC_EXTENSIONS:
+            sample = tmp_path / name
+            sample.write_text("Bearer sk-ant-api03-" + "ab12" * 8 + "\n",
+                              encoding="utf-8")
+            findings = scanner.scan_file(str(sample))
+            assert any(n == "Anthropic API key" for n, _, _ in findings), (
+                f"{name}: strong patterns must not be softened by the allowlist"
+            )
+
+    # Assembled from fragments, exactly the way scan_secrets.py builds its
+    # own path patterns: writing the header literally would make this test file
+    # a permanent false positive for every --full run, and the fix for that is
+    # always to suppress something, which is how the next real leak gets through.
+    _PEM_HEADER = ("-----BEGIN " + "PRIVATE " + "KEY-----")
+
+    # 40+ ASCII bytes carrying at least 16 distinct characters and a digit — the
+    # exact combination the entropy heuristic exists for, embedded on a line
+    # that a binary file produces. Line-scanning the file reports a "possible
+    # secret" out of the raw byte run.
+    _ENTROPY_RUN = (b"Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3" * 3)
+
+    def test_binary_files_produce_no_garbage_findings(self, tmp_path):
+        """Line-scanning a binary is where the entropy heuristic explodes.
+
+        A byte run with 40+ characters and 16 distinct ones reads as a "possible
+        secret" once decoded, so a naive scanner reports it — out of a raw byte
+        run. One spurious finding per binary trains whoever reads the report to
+        skim, which is its own kind of coverage failure.
+
+        The assertion is deliberately a NEGATIVE one. A test that only checks a
+        private key inside a binary passes either way (the text scanner finds
+        that too), so it never proves the binary branch is reached — which is
+        precisely why this guard went missing first.
+        """
+        sample = tmp_path / "blob.bin"
+        sample.write_bytes(b"\x00\x01" + self._ENTROPY_RUN + b"\x00")
+        assert scanner._looks_binary(str(sample)), (
+            "this fixture stopped being binary — the test would no longer "
+            "prove anything about the binary branch"
+        )
+        assert scanner.scan_file(str(sample)) == []
+
+    def test_binary_files_are_still_checked_for_private_keys(self, tmp_path):
+        """With the garbage gone, the one exception worth keeping: a key
+        header inside a binary still has to be reported."""
+        sample = tmp_path / "image.png"
+        sample.write_bytes(b"\x89PNG\x00\x00\x00" + self._PEM_HEADER.encode())
+        assert any(n == "Private key" for n, _, _ in
+                   scanner.scan_file(str(sample)))
+
+    def test_per_line_allow_comment_is_honoured(self, tmp_path):
+        sample = tmp_path / "sample.py"
+        sample.write_text(
+            "kept = 'sk-or-v1-" + "ab12" * 9 + "'  # gitleaks:allow\n",
+            encoding="utf-8",
+        )
+        assert scanner.scan_file(str(sample)) == []
+
+    def test_allow_comment_does_not_suppress_the_next_line(self, tmp_path):
+        """The comment is per line, not per file: suppressing a reviewed line
+        must not blind the scanner to everything after it."""
+        sample = tmp_path / "sample.py"
+        sample.write_text(
+            "ok = 1  # gitleaks:allow\n"
+            "bad = 'sk-or-v1-" + "ab12" * 9 + "'\n",
+            encoding="utf-8",
+        )
+        findings = scanner.scan_file(str(sample))
+        assert any(n == "OpenRouter API key" for n, _, _ in findings)
+
+    def test_lockfile_entropy_noise_is_not_a_finding(self, tmp_path):
+        sample = tmp_path / "package-lock.json"
+        sample.write_text(
+            '"integrity": "sha512-bX9F2pQ7vN4zR8wA1cD6hJ3mT5yB0gL2sE9'
+            'iU4oP7aC1dF6vB0gL2sE9iU4oP"\n',
+            encoding="utf-8",
+        )
+        names = _names(scanner.scan_file(str(sample)))
+        assert "High-entropy string (possible secret)" not in names
+
+
+class TestFullMode:
+    """pre-commit and pre-push scan the DIFF, so a key already sitting in a
+    tracked file never fails anything. --full is the mode that closes it."""
+
+    def test_get_tracked_files_returns_the_tree(self):
+        files = scanner.get_tracked_files()
+        assert any(f.endswith("pyproject.toml") or f.endswith("README.md")
+                   for f in files) or len(files) > 10, files[:5]
+
+    def test_full_mode_is_selectable(self):
+        assert getattr(scanner, "MODES", None), "MODES table disappeared"
+        assert "--full" in scanner.MODES
+
+    def test_no_real_secret_in_the_tracked_tree(self):
+        """Run the full scan, not just the diff."""
+        files = scanner.get_tracked_files()
+        findings = []
+        for f in files:
+            if not (Path(scanner.__file__).parent.parent / f).is_file():
+                continue
+            findings.extend(scanner.scan_file(
+                str(Path(scanner.__file__).parent.parent / f)))
+        assert findings == [], findings[:8]
+
+
 def test_scanner_does_not_flag_its_own_pattern_definitions():
+    assert scanner.scan_file(str(SCANNER_PATH)) == []
+
+
+def test_path_exempt_matches_absolute_and_relative_paths():
+    """The exemption must not depend on how the caller spells the path.
+
+    git ls-files yields relative paths, so an equality check works there — and
+    that is exactly why the first version looked correct. A caller passing an
+    absolute path bypassed it, and the scanner failed its own file.
+    """
+    rel = '.github/scripts/scan_secrets.py'
+    assert scanner.is_path_exempt(rel)
+    assert scanner.is_path_exempt('/home/x/Projects/Sharing_atlas/' + rel)
+    assert scanner.is_path_exempt('somewhere/else/' + rel)
+    # A different file with a similar name must NOT be exempt.
+    assert not scanner.is_path_exempt('.github/scripts/other.py')
+    assert not scanner.is_path_exempt('my_scan_secrets.py')
+
+
+def test_absolute_path_scan_of_the_scanner_is_clean():
+    """And the exemption actually takes effect for that caller."""
     assert scanner.scan_file(str(SCANNER_PATH)) == []
 
 
