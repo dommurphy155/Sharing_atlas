@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Dict
 
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
@@ -135,12 +135,42 @@ def sync_pool_metrics(provider: str, pool: Any) -> None:
         ).set(remaining)
 
 
+_last_published_trips: Dict[str, int] = {}
+
+
 def sync_circuit_metrics(provider: str, breaker_stats: dict) -> None:
-    """Push circuit breaker state into the gauge."""
+    """Push circuit breaker state and trip count into the gauges.
+
+    The trip counter used to be declared and exported but never incremented,
+    so ``atlas_circuit_trips_total`` read 0 forever — a metric that lies,
+    indistinguishable from "the breaker never opened". The count exists in the
+    same ``breaker_stats`` dict (``total_trips``, also exposed by
+    /health/circuit), so it is published here alongside the state.
+
+    A prometheus Counter only has ``.inc()``, so the delta against the last
+    published value is what gets added; a Counter that is reset by setting
+    would not behave like a counter at all.
+    """
     state_map = {"closed": 0, "open": 1, "half_open": 2}
     CIRCUIT_STATE.labels(provider=provider).set(
         state_map.get(breaker_stats.get("state", "closed"), 0)
     )
+
+    trips = int(breaker_stats.get("total_trips", 0) or 0)
+    first_time = provider not in _last_published_trips
+    previous = _last_published_trips.get(provider, 0)
+    if trips > previous:
+        CIRCUIT_TRIPS.labels(provider=provider).inc(trips - previous)
+    elif first_time:
+        # A prometheus_counter does not export a series until something is
+        # incremented, so without this the trips series is ABSENT — not 0 —
+        # until the breaker opens for the first time. An absent series is
+        # indistinguishable from a deleted metric in a dashboard, so it is
+        # seeded at 0 on the first sync.
+        CIRCUIT_TRIPS.labels(provider=provider).inc(0)
+    # If the breaker stats were reset (restart), re-baseline rather than
+    # reporting a negative delta — a counter cannot go backwards.
+    _last_published_trips[provider] = trips
 
 
 def record_cache_op(op: str, result: str = "ok") -> None:
