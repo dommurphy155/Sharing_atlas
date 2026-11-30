@@ -145,12 +145,41 @@ def get_proxy_url() -> str:
     return os.environ.get("ATLAS_PROXY_URL", "http://127.0.0.1:8788")
 
 
+def _load_env_file() -> None:
+    """Load .env into os.environ — first-wins, like systemd's EnvironmentFile.
+
+    proxy.config reads LISTEN_HOST/KEY_FILE/... straight out of os.environ
+    (see proxy/config.py:_env), so without this the CLI resolves every
+    setting from its built-in default instead of .env. Under systemd that
+    never bites because EnvironmentFile= injects the values; run the CLI by
+    hand in a plain shell and it reports the opposite of the truth — it
+    claimed Listen 127.0.0.1 while the proxy was actually bound to 0.0.0.0.
+    An operator reading `atlas status` had no reason to doubt it.
+    """
+    path = REPO_ROOT / ".env"
+    if not path.is_file():
+        return
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
+
+
 def _resolve_listen() -> tuple[str, int]:
     """Return (host, port) from .env / ATLAS_LISTEN_* / built-in default.
 
     Runs the actual config import when possible — single source of truth.
     """
     sys.path.insert(0, str(REPO_ROOT))
+    _load_env_file()
     try:
         from proxy.config import LISTEN_HOST, LISTEN_PORT
         return LISTEN_HOST, LISTEN_PORT
@@ -402,9 +431,30 @@ def cmd_doctor(args) -> int:
     # Repo & layout
     all_ok &= _check_item("repo root", REPO_ROOT.is_dir(), str(REPO_ROOT))
     all_ok &= _check_item("proxy package", (PROXY_PKG / "main.py").is_file())
-    for d in ("data/openrouter_data",
-              "data/proxy_data", "data/payloads", "proxy/logs"):
+
+    _load_env_file()
+    for d in ("data/openrouter_data", "data/proxy_data", "proxy/logs"):
         all_ok &= _check_item(d + "/", (REPO_ROOT / d).is_dir())
+
+    # The payload directory is only required when payload saving is ON, and
+    # routes._save_payload creates it on demand (os.makedirs exist_ok=True),
+    # so flagging a missing one here reported a problem for a fresh install
+    # that has none. A false positive in doctor trains the operator to ignore
+    # doctor — the opposite of the point. Check the *configured* directory,
+    # and only when it is actually used.
+    try:
+        from proxy.config import SAVE_PAYLOAD_FILES, PAYLOAD_DIR  # type: ignore
+        payload_required = bool(SAVE_PAYLOAD_FILES)
+        payload_dir = str(PAYLOAD_DIR)
+    except Exception:
+        payload_required = os.environ.get(
+            "SAVE_PAYLOAD_FILES", "").strip().lower() in ("1", "true", "yes", "on")
+        payload_dir = os.environ.get("PAYLOAD_DIR", "/tmp/atlas_payloads")
+    if payload_required:
+        all_ok &= _check_item(payload_dir, os.path.isdir(payload_dir),
+                              "SAVE_PAYLOAD_FILES is on — the proxy writes here")
+    else:
+        CONSOLE.print("  ℹ [dim]payload saving off — no payload directory needed[/dim]")
 
     # Venv + deps
     all_ok &= _check_item(".venv", VENV_PY.exists(), str(VENV_PY))
@@ -502,6 +552,7 @@ def cmd_check(args) -> int:
 def cmd_config(args) -> int:
     section("Atlas proxy — config")
     sys.path.insert(0, str(REPO_ROOT))
+    _load_env_file()
     try:
         from proxy.config import (
             LISTEN_HOST, LISTEN_PORT, PROVIDER, get_default_model,
