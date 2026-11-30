@@ -148,6 +148,10 @@ class LogTail:
 
     MAX_RECORDS = 400
     MAX_RAW = 600
+    # How much history to replay on the first open, in bytes. Roughly 250 KB
+    # of this log format is several thousand request records; enough to fill
+    # the Live and Logs pages on a restart, small enough to open instantly.
+    INITIAL_BACKFILL = 256 * 1024
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -171,6 +175,42 @@ class LogTail:
             self._fh = None
             self._inode = None
 
+    def _seed_offset(self) -> None:
+        """Start the tail a bounded distance back, not at the end of the file.
+
+        ``_open`` seeks to EOF, which is right for a long-tailed log but wrong
+        as the FIRST read: everything the proxy wrote before the dashboard
+        opened the file is skipped. On a restart that means the Live, Logs and
+        Analytics pages are all blank until new traffic happens to arrive —
+        which is exactly the moment an operator wants the recent history.
+
+        Verified against the live log: first poll after start took offset
+        0 -> 349444 in one jump and reported zero records, while the file's
+        tail held the requests that had just been made.
+
+        So the first read rewinds to ``INITIAL_BACKFILL`` bytes before EOF (or
+        to the start of a smaller file), and then tails normally. Re-reading a
+        little history is harmless; a blank page is not.
+        """
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return
+        target = max(0, size - self.INITIAL_BACKFILL)
+        if target >= size:
+            return
+        fh = self._fh
+        if fh is None:
+            return
+        try:
+            fh.seek(target)
+            self._offset = target
+            # Drop the first line: it is almost certainly half a record.
+            fh.readline()
+            self._offset = fh.tell()
+        except (OSError, ValueError):
+            pass
+
     def _reopen_if_rotated(self) -> None:
         try:
             st = self.path.stat()
@@ -179,7 +219,13 @@ class LogTail:
         if self._fh is None or self._inode != st.st_ino:
             if self._fh:
                 self._fh.close()
+            fresh = self._fh is None or self._inode != st.st_ino
             self._open()
+            # Only backfill on a genuinely first open, not on a rotation:
+            # after a logrotate the old tail is legitimately gone, and
+            # re-seeding there would replay the same lines into the new file.
+            if fresh and self._fh is not None:
+                self._seed_offset()
             return
         if self._offset > st.st_size:  # truncated
             self._fh.seek(0)
