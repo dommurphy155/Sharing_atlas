@@ -202,6 +202,23 @@ export const api = {
 
   // Audit chain verification
   auditVerify: () => req<any>("/security/audit/verify"),
+
+  // 2FA (TOTP) enrollment — backend routes existed, UI never called them.
+  totpSetup: (password: string) =>
+    req<any>("/security/totp/setup", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  totpVerify: (code: string, password: string) =>
+    req<any>("/security/totp/verify", {
+      method: "POST",
+      body: JSON.stringify({ code, password }),
+    }),
+  // Key utilisation (pool-index joined, masked) — the /keys page's detail twin.
+  keyUtilisation: () => req<any>("/keys/utilisation"),
+  // Revoke the CURRENT session too (logout-all) — distinct from revoking others.
+  logoutAll: () =>
+    req<any>("/auth/logout-all", { method: "POST", body: "{}" }),
 };
 
 export { csrfToken };

@@ -14,7 +14,6 @@ router = APIRouter(prefix="/api", tags=["keys"])
 @router.get("/keys")
 def list_keys(request: Request, limit: int = 400, offset: int = 0) -> dict:
     require_session(request)
-    live = proxy_client.key_health() or {}
     keys = key_service.list_keys()
     total = len(keys)
     # The table renders a bounded page; shipping 1000+ key records per poll is
@@ -23,7 +22,9 @@ def list_keys(request: Request, limit: int = 400, offset: int = 0) -> dict:
     window = keys if limit == 0 else keys[int(offset):int(offset) + limit]
     return {
         "keys": window,
-        "summary": live.get("summary", {}),
+        # /health/keys has no top-level "summary" — aggregate the providers'
+        # summaries, or the strip's Healthy/Cooling/Suspended read 0 forever.
+        "summary": proxy_client.aggregate_key_summary(),
         "pool": {
             "total": total,
             "enabled": sum(1 for k in keys if k["enabled"]),
@@ -95,7 +96,8 @@ def toggle_key(body: ToggleBody, request: Request) -> dict:
     security.audit("key_enabled" if body.enabled else "key_disabled", "",
                    client_ip(request), f"fp={body.fingerprint}")
     return {"ok": True, "enabled": body.enabled,
-            "note": "Keypool reloads on next proxy restart."}
+            "note": "The proxy hot-reloads the key file every ~5s; the key "
+                    "leaves/rejoins the pool within seconds."}
 
 
 class BulkBody(BaseModel):

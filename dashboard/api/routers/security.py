@@ -20,6 +20,7 @@ router = APIRouter(prefix="/api", tags=["security"])
 def security_overview(request: Request) -> dict:
     require_session(request)
     chain_ok, broken_at, chain_state = security.verify_audit_chain()
+    admin = security.get_admin() or {}
     return {
         "sessions": security.list_sessions(),
         "audit": security.recent_audit(60),
@@ -27,6 +28,9 @@ def security_overview(request: Request) -> dict:
         "audit_chain_ok": chain_ok,
         "audit_chain_state": chain_state,
         "audit_chain_broken_at": broken_at if not chain_ok else None,
+        # Drives the 2FA enrollment card; the TOTP endpoints below are
+        # unreachable from the UI without this flag.
+        "totp_enabled": bool(admin.get("totp_enabled")),
     }
 
 

@@ -4,7 +4,9 @@ import { api } from "../lib/api";
 export default function Login({ onDone }: { onDone: () => void }) {
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
+  const [recovery, setRecovery] = useState("");
   const [needs2fa, setNeeds2fa] = useState(false);
+  const [useRecovery, setUseRecovery] = useState(false);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -12,7 +14,14 @@ export default function Login({ onDone }: { onDone: () => void }) {
     setErr("");
     setBusy(true);
     try {
-      await api.login(needs2fa ? { password, code } : { password });
+      // The recovery-code path is part of the login contract: a lost
+      // authenticator must not lock the administrator out.
+      const body: any = needs2fa
+        ? useRecovery
+          ? { password, recovery_code: recovery }
+          : { password, code }
+        : { password };
+      await api.login(body);
       onDone();
     } catch (e: any) {
       // 428 = password accepted, second factor required. Switch the form
@@ -53,7 +62,7 @@ export default function Login({ onDone }: { onDone: () => void }) {
             disabled={needs2fa}
           />
         </div>
-        {needs2fa && (
+        {needs2fa && !useRecovery && (
           <div className="field">
             <label>Authentication code</label>
             <input
@@ -67,9 +76,39 @@ export default function Login({ onDone }: { onDone: () => void }) {
             />
           </div>
         )}
+        {needs2fa && useRecovery && (
+          <div className="field">
+            <label>Recovery code</label>
+            <input
+              className="input mono"
+              value={recovery}
+              onChange={(e) => setRecovery(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && submit()}
+              autoFocus
+            />
+          </div>
+        )}
+        {needs2fa && (
+          <button
+            type="button"
+            className="card-link"
+            style={{ marginBottom: 12, background: "none", border: "none", padding: 0, cursor: "pointer" }}
+            onClick={() => {
+              setUseRecovery((v) => !v);
+              setErr("");
+            }}
+          >
+            {useRecovery ? "Use authenticator code instead" : "Lost your device? Use a recovery code"}
+          </button>
+        )}
         <button
           className="btn btn-primary btn-block"
-          disabled={busy || !password || (needs2fa && !code)}
+          disabled={
+            busy ||
+            !password ||
+            (needs2fa &&
+              (useRecovery ? !recovery.trim() : code.length < 6))
+          }
           onClick={submit}
         >
           {busy ? "Signing in…" : "Sign in"}

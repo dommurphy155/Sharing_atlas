@@ -14,6 +14,10 @@ export default function Analytics() {
   const [d, setD] = useState<any>(null);
   const [hours, setHours] = useState(6);
   const [err, setErr] = useState("");
+  // The 3h/6h/24h selector used to be inert — it set state nothing consumed.
+  // The series it selects comes from /analytics/series?hours=, which the
+  // aggregate /analytics payload does not cover (that one is fixed at 6h).
+  const [seriesData, setSeriesData] = useState<any[]>([]);
 
   async function load() {
     try {
@@ -23,11 +27,22 @@ export default function Analytics() {
       setErr(e.message);
     }
   }
+  async function loadSeries(h: number) {
+    try {
+      const r = await api.series(h);
+      setSeriesData(r.series || []);
+    } catch {
+      /* keep the previous series — a blip must not blank the charts */
+    }
+  }
   useEffect(() => {
     load();
     const t = setInterval(load, 15000);
     return () => clearInterval(t);
   }, []);
+  useEffect(() => {
+    loadSeries(hours);
+  }, [hours]);
 
   if (err)
     return (
@@ -37,7 +52,7 @@ export default function Analytics() {
     );
   if (!d) return <div className="skeleton" style={{ height: 420 }} />;
 
-  const s: any[] = d.series || [];
+  const s: any[] = seriesData;
   const totalReq = (d.models || []).reduce((a: number, m: any) => a + m.requests, 0);
   const totalErr = (d.models || []).reduce((a: number, m: any) => a + m.errors, 0);
 
@@ -45,7 +60,7 @@ export default function Analytics() {
     <>
       <PageHead
         title="Analytics"
-        sub={`sampled every ${d.interval_seconds}s · ${d.samples} buckets retained · nothing fabricated`}
+        sub={`sampled every ${d.interval_seconds}s · ${d.samples} buckets retained · nothing fabricated · series: last ${hours}h`}
         actions={
           <div className="seg">
             {[3, 6, 24].map((h) => (

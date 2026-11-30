@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
-import { Card, PageHead, Badge, Empty, KV, Modal, ago } from "../components/ui";
+import { Card, PageHead, Badge, Empty, KV, Modal, PasswordField, ago } from "../components/ui";
 import { useToast } from "../components/Toast";
 
 export default function Security() {
@@ -11,6 +11,16 @@ export default function Security() {
   const [next, setNext] = useState("");
   const [busy, setBusy] = useState(false);
   const toast = useToast();
+
+  // 2FA enrollment flow: setup → verify → recovery codes.
+  const [totp, setTotp] = useState<null | "setup" | "verify" | "codes">(null);
+  const [totpSecret, setTotpSecret] = useState<any>(null);
+  const [totpCode, setTotpCode] = useState("");
+  const [totpPw, setTotpPw] = useState("");
+  const [recovery, setRecovery] = useState<string[]>([]);
+  // Audit chain on-demand verification (GET /security/audit/verify).
+  const [audit, setAudit] = useState<any>(null);
+  const [auditing, setAuditing] = useState(false);
 
   async function load() {
     try {
@@ -23,6 +33,57 @@ export default function Security() {
   useEffect(() => {
     load();
   }, []);
+
+  async function runAuditVerify() {
+    setAuditing(true);
+    try {
+      setAudit(await api.auditVerify());
+    } catch (e: any) {
+      setAudit({ ok: false, state: "error", error: e.message });
+    } finally {
+      setAuditing(false);
+    }
+  }
+
+  async function totpSetup() {
+    setBusy(true);
+    try {
+      setTotpSecret(await api.totpSetup(totpPw));
+      setTotp("verify");
+      setTotpPw("");
+    } catch (e: any) {
+      toast(e.message, "bad");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function totpVerify() {
+    setBusy(true);
+    try {
+      const r = await api.totpVerify(totpCode, totpPw);
+      setRecovery(r.recovery_codes || []);
+      setTotp("codes");
+      setTotpPw("");
+      setTotpCode("");
+      toast("2FA enabled — store your recovery codes");
+      await load();
+    } catch (e: any) {
+      toast(e.message, "bad");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function logoutAll() {
+    try {
+      await api.logoutAll();
+      toast("Signed out everywhere");
+      window.location.reload();
+    } catch (e: any) {
+      toast(e.message, "bad");
+    }
+  }
 
   async function submit() {
     setBusy(true);
@@ -67,6 +128,12 @@ export default function Security() {
         sub="password, sessions and the administrative audit trail"
         actions={
           <>
+            <button className="btn" onClick={logoutAll}>
+              Sign out everywhere
+            </button>
+            <button className="btn" onClick={runAuditVerify} disabled={auditing}>
+              {auditing ? "Verifying…" : "Verify audit chain"}
+            </button>
             <button
               className="btn"
               onClick={() => {
@@ -161,9 +228,55 @@ export default function Security() {
               ["Setup", "closed (admin exists)"],
             ]}
           />
+          {audit && (
+            <div
+              className={audit.ok ? "hint" : "form-error"}
+              style={{ marginTop: 12 }}
+            >
+              {audit.ok
+                ? `Audit chain verified on demand${audit.state ? ` (${audit.state})` : ""}.`
+                : `Verification failed: ${audit.state || audit.error || "unknown"}`}
+            </div>
+          )}
           <div className="hint" style={{ marginTop: 12 }}>
             The dashboard has no default credentials. The first password set
             claims the administrator slot and setup closes permanently.
+          </div>
+        </Card>
+
+        <Card
+          title="Two-factor authentication"
+          sub="TOTP — time-based codes from any authenticator app"
+        >
+          <KV
+            rows={[
+              [
+                "Status",
+                <Badge tone={d.totp_enabled ? "ok" : "warn"}>
+                  {d.totp_enabled ? "enabled" : "not enabled"}
+                </Badge>,
+              ],
+              ["Login", d.totp_enabled ? "password + 6-digit code" : "password only"],
+            ]}
+          />
+          <div className="row" style={{ marginTop: 14 }}>
+            <button
+              className="btn btn-primary"
+              disabled={!!d.totp_enabled}
+              onClick={() => {
+                setTotp("setup");
+                setTotpPw("");
+                setTotpCode("");
+                setRecovery([]);
+              }}
+            >
+              {d.totp_enabled ? "Already enabled" : "Enable 2FA"}
+            </button>
+          </div>
+          <div className="hint" style={{ marginTop: 12 }}>
+            Enrollment issues a secret and provisioning URI, verifies one code,
+            and returns 10 single-use recovery codes. Without 2FA the password
+            alone unlocks this control centre.
           </div>
         </Card>
       </div>
@@ -293,6 +406,133 @@ export default function Security() {
               Every session except the one you are using is revoked. You stay
               signed in.
             </p>
+          )}
+        </Modal>
+      )}
+
+      {totp && (
+        <Modal
+          title={
+            totp === "setup"
+              ? "Enable two-factor authentication"
+              : totp === "verify"
+                ? "Verify your authenticator"
+                : "Recovery codes"
+          }
+          onClose={() => setTotp(null)}
+          actions={
+            totp === "setup" ? (
+              <>
+                <button className="btn" onClick={() => setTotp(null)}>
+                  Cancel
+                </button>
+                <button
+                  className="btn btn-primary"
+                  disabled={busy || !totpPw}
+                  onClick={totpSetup}
+                >
+                  {busy ? "Working…" : "Generate secret"}
+                </button>
+              </>
+            ) : totp === "verify" ? (
+              <>
+                <button className="btn" onClick={() => setTotp("setup")}>
+                  Back
+                </button>
+                <button
+                  className="btn btn-primary"
+                  disabled={busy || !totpPw || totpCode.length < 6}
+                  onClick={totpVerify}
+                >
+                  {busy ? "Verifying…" : "Verify & enable"}
+                </button>
+              </>
+            ) : (
+              <button className="btn btn-primary" onClick={() => setTotp(null)}>
+                I stored my codes
+              </button>
+            )
+          }
+        >
+          {totp === "setup" && (
+            <div className="field">
+              <label>Confirm with your password</label>
+              <input
+                className="input"
+                type="password"
+                value={totpPw}
+                onChange={(e) => setTotpPw(e.target.value)}
+                autoComplete="current-password"
+              />
+              <div className="hint">
+                Enrollment generates a TOTP secret tied to this administrator.
+              </div>
+            </div>
+          )}
+
+          {totp === "verify" && totpSecret && (
+            <>
+              <div className="field">
+                <label>Provisioning URI (or add the secret manually)</label>
+                <pre
+                  className="mono"
+                  style={{
+                    fontSize: 11,
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-all",
+                    background: "var(--bg)",
+                    border: "1px solid var(--border-soft)",
+                    borderRadius: "var(--r-1)",
+                    padding: 8,
+                  }}
+                >
+                  {totpSecret.uri}
+                </pre>
+              </div>
+              <div className="field">
+                <label>Secret</label>
+                <div className="mono" style={{ fontSize: 12 }}>
+                  {totpSecret.secret}
+                </div>
+              </div>
+              <div className="field">
+                <label>6-digit code from your authenticator</label>
+                <input
+                  className="input"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value)}
+                />
+              </div>
+              <PasswordField
+                value={totpPw}
+                onChange={setTotpPw}
+                label="Confirm with your password"
+              />
+            </>
+          )}
+
+          {totp === "codes" && (
+            <>
+              <p style={{ fontSize: 12, color: "var(--text-2)", marginBottom: 12 }}>
+                Store these single-use recovery codes now — they are shown once.
+                Each works instead of an authenticator code at sign-in.
+              </p>
+              <div
+                className="mono"
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: 6,
+                  fontSize: 12,
+                }}
+              >
+                {recovery.map((c) => (
+                  <div key={c}>{c}</div>
+                ))}
+              </div>
+            </>
           )}
         </Modal>
       )}

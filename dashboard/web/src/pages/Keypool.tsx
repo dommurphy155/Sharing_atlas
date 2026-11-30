@@ -385,8 +385,8 @@ export default function Keypool() {
         >
           <p style={{ fontSize: 12, color: "var(--text-2)", marginBottom: 12 }}>
             {target.enabled
-              ? "The key is commented out of the key file. The running proxy keeps using it until restart."
-              : "The key is uncommented and rejoins the pool on next proxy restart."}
+              ? "The key is commented out of the key file. The proxy hot-reloads the key file every ~5 seconds, so it leaves the pool within seconds — requests already in flight on it may fail."
+              : "The key is uncommented and rejoins the pool within ~5 seconds — the proxy hot-reloads the key file."}
           </p>
           <PasswordField value={pw} onChange={setPw} />
         </Modal>
@@ -429,7 +429,8 @@ export default function Keypool() {
           }
         >
           <p style={{ fontSize: 12, color: "var(--text-2)", marginBottom: 12 }}>
-            Applies to {sel.size} selected keys. Takes effect on next proxy
+            Applies to {sel.size} selected keys. Takes effect within ~5 seconds
+            — the proxy hot-reloads the key file continuously, not on next
             restart.
           </p>
           <PasswordField value={pw} onChange={setPw} />
