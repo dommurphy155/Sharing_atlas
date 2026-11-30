@@ -609,6 +609,11 @@ def _resolve_key_file() -> Path:
     reads at runtime so imports land in the same place.
     """
     sys.path.insert(0, str(REPO_ROOT))
+    # .env must be loaded first: proxy.config reads KEY_FILE from os.environ
+    # only, so without this an operator who overrides KEY_FILE in .env gets
+    # keys written to the code default — a file the proxy never reads. The
+    # import then reports success while the proxy cannot see the key.
+    _load_env_file()
     try:
         from proxy.config import KEY_FILE  # noqa: WPS433
         return Path(KEY_FILE)

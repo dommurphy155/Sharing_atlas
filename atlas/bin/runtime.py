@@ -475,6 +475,13 @@ class SystemdUserRuntime:
         unit_dir = self.unit_dir
         unit_path = unit_dir / self.service_name
 
+        # Security: the proxy is unauthenticated and hands out pooled
+        # upstream keys, so the bind address is the boundary. proxy/config.py
+        # now defaults LISTEN_HOST to 127.0.0.1; this unit inherits whatever
+        # <repo>/.env pins via EnvironmentFile. A non-loopback LISTEN_HOST
+        # must be paired with ATLAS_API_TOKEN — proxy/auth_gate.py requires
+        # it from every non-loopback client, while loopback clients (plugin,
+        # dashboard, CLI) stay token-free.
         # Feature flags the proxy needs but that .env does not carry.
         # The proxy's own defaults are off (PER_REQUEST_PROVIDER_ENABLED
         # defaults to False), so a unit without these lines silently disables
@@ -1361,14 +1368,40 @@ HEALTH_TIMEOUT_S = 6.0
 HEALTH_POLL_S = 0.25
 
 
+def _load_env_file(repo_root: Path) -> None:
+    """Load <repo>/.env into os.environ — first-wins, like EnvironmentFile=.
+
+    proxy.config reads LISTEN_PORT from os.environ only. Under systemd the
+    unit's EnvironmentFile= injects it, so the proxy is always right; anything
+    run by hand in a plain shell resolves the code default instead and then
+    reports the opposite of the truth.
+    """
+    path = repo_root / ".env"
+    if not path.is_file():
+        return
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
+
+
 def _health_url(repo_root: Path) -> str:
-    """Resolve the actual proxy port for this repo.
+    """Resolve the proxy port for this repo.
 
     Priority:
-      1. ``data/bound_port`` — written by the running proxy with the port
-         it actually bound to. Honors port-collision fallback at runtime.
-      2. ``proxy.config.LISTEN_PORT`` — the configured default (fork: 8000,
-         NOT prod's 8000).
+      1. ``data/bound_port`` — the port the running proxy recorded. Read it if
+         present; note that the proxy does not currently write this file and
+         has no port-collision fallback (proxy/main.py binds LISTEN_PORT
+         directly via uvicorn.run), so in practice resolution lands on (2).
+      2. ``proxy.config.LISTEN_PORT`` — .env first, then the code default.
       3. The fork's compiled-in default.
     """
     port: int | None = None
@@ -1382,6 +1415,9 @@ def _health_url(repo_root: Path) -> str:
             pass
     if port is None:
         try:
+            # .env must be loaded before importing config, or an operator who
+            # pins LISTEN_PORT in .env gets probed on the code default.
+            _load_env_file(repo_root)
             sys.path.insert(0, str(repo_root))
             from proxy.config import LISTEN_PORT  # type: ignore
             port = int(LISTEN_PORT)
