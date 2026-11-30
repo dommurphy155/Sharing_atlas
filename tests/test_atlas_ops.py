@@ -64,3 +64,77 @@ def test_request_log_summary_never_returns_sensitive_entry_fields(tmp_path: Path
 
     for forbidden in ("client_ip", "203.0.113.7", "request_id", "synthetic-id", "request_body", "synthetic prompt"):
         assert forbidden not in serialized
+
+
+def test_health_snapshot_returns_only_aggregate_fields(monkeypatch):
+    calls = []
+
+    def fake_get_json(url, timeout):
+        calls.append(url)
+        if url.endswith("/health"):
+            return 200, {
+                "status": "ok",
+                "keys": {"total": 3, "healthy": 2},
+                "providers": {"openrouter": {}, "nvidia": {}},
+                "listen": "127.0.0.1:8788",
+                "rate_limit_remaining": 17,
+            }
+        return 200, {"status": "ok"}
+
+    monkeypatch.setattr(atlas_ops, "_get_json", fake_get_json, raising=False)
+    result = atlas_ops.health_snapshot(proxy_port=8788, dashboard_port=8080, timeout=1.0)
+
+    assert result == {
+        "schema_version": 1,
+        "ok": True,
+        "proxy": {
+            "state": "healthy", "http_status": 200, "status": "ok",
+            "keys_total": 3, "keys_healthy": 2, "provider_count": 2,
+        },
+        "dashboard": {"state": "healthy", "http_status": 200, "status": "ok"},
+    }
+    assert len(calls) == 2
+    assert all(url.startswith("http://127.0.0.1:") for url in calls)
+    assert "listen" not in json.dumps(result)
+    assert "rate_limit_remaining" not in json.dumps(result)
+
+
+def test_health_snapshot_marks_rate_limited_and_unreachable(monkeypatch):
+    def fake_get_json(url, timeout):
+        if url.endswith("/health"):
+            return 429, {"status": "rate_limited"}
+        raise OSError("synthetic connection failure")
+
+    monkeypatch.setattr(atlas_ops, "_get_json", fake_get_json, raising=False)
+    result = atlas_ops.health_snapshot(proxy_port=8788, dashboard_port=8080, timeout=0.1)
+
+    assert result["ok"] is False
+    assert result["proxy"]["state"] == "rate_limited"
+    assert result["dashboard"]["state"] == "unreachable"
+    assert "synthetic connection failure" not in json.dumps(result)
+
+
+def test_health_snapshot_rejects_invalid_ports():
+    with pytest.raises(ValueError, match="port"):
+        atlas_ops.health_snapshot(proxy_port=0, dashboard_port=8080, timeout=1.0)
+
+
+def test_health_cli_json_returns_zero_when_both_services_are_healthy(monkeypatch, capsys):
+    monkeypatch.setattr(atlas_ops, "health_snapshot", lambda **kwargs: {
+        "schema_version": 1,
+        "ok": True,
+        "proxy": {"state": "healthy", "http_status": 200, "status": "ok",
+                  "keys_total": 1, "keys_healthy": 1, "provider_count": 1},
+        "dashboard": {"state": "healthy", "http_status": 200, "status": "ok"},
+    })
+    assert atlas_ops.main(["health", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_request_log_cli_strict_returns_two_when_log_is_malformed(tmp_path, capsys):
+    path = tmp_path / "requests.jsonl"
+    path.write_text("not-json\n", encoding="utf-8")
+    assert atlas_ops.main(["request-log", "--file", str(path), "--json", "--strict"]) == 2
+    output = capsys.readouterr().out
+    assert json.loads(output)["malformed_lines"] == 1
+    assert str(path) not in output
