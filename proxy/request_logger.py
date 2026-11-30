@@ -22,9 +22,24 @@ class RequestLogger:
         self._file = None
     
     def _open_file(self):
-        """Lazily open file in append mode."""
+        """Lazily open file in append mode.
+
+        chmod 0600 after opening: ``open(path, "a")`` creates with the process
+        umask, which is 002 on this box, so the request log ended up
+        group/world-readable (0664). Same class of bug as the key-file writers
+        in proxy/config.py — the log holds client IPs and per-request traffic
+        detail, which is not for other local accounts either. The mode is
+        forced on every call because a file that already exists keeps its old
+        mode.
+        """
         if self._file is None and self.log_path:
+            import os
+            import stat
             self._file = open(self.log_path, "a", encoding="utf-8")
+            try:
+                os.chmod(self.log_path, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
     
     def log_request(self, data: Dict[str, Any]) -> None:
         """Log a request entry.
