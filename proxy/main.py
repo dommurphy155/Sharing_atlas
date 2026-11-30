@@ -46,6 +46,7 @@ from .config import (
 from .keypool import KeyPool, load_keys
 from .proxy import ProxyCore
 from .health import KeyProber
+from .request_logger import RequestLoggingMiddleware, shutdown_request_logger
 from . import prettylog as _prettylog
 
 # Cross-platform console encoding: configure streams before logging handlers attach.
@@ -221,6 +222,8 @@ async def lifespan(app: FastAPI):
     for core in proxies.values():
         await core.stop()
     routes.proxies = None
+    # Flush and close the request-log file handle (no-op without REQUEST_LOG).
+    shutdown_request_logger()
     log.info("Shutdown complete")
 
 
@@ -344,6 +347,11 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization"],
     expose_headers=["x-request-id"],
 )
+
+# Request logging (analytics JSONL). Outermost middleware — added last, so it
+# sees every request, including the paths that never reach a handler (404s)
+# and early-return error responses. No-op unless REQUEST_LOG is set.
+app.add_middleware(RequestLoggingMiddleware)
 
 app.include_router(routes.router)
 

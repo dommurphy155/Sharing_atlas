@@ -4,7 +4,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 
 class RequestLogger:
     """Log requests to a JSONL file for analytics and debugging.
@@ -113,13 +113,20 @@ class RequestInspector:
         
         return entries
     
-    def get_stats(self, limit: int = 100) -> Dict[str, Any]:
+    def get_stats(self, limit: int = 100, entries: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Get aggregated statistics from the log.
-        
+
+        Args:
+            limit: Max entries to read from the file when *entries* is None.
+            entries: Pre-filtered entries (e.g. from a dashboard query).
+                When given, *limit* is ignored — lets callers aggregate a
+                filtered view without re-reading the file.
+
         Returns:
             Dict with counts, latencies, and error rates by provider/model.
         """
-        entries = self.read_entries(limit)
+        if entries is None:
+            entries = self.read_entries(limit)
         
         stats = {
             "total_requests": len(entries),
@@ -201,12 +208,140 @@ def get_request_logger() -> Optional[RequestLogger]:
 
 def init_request_logger() -> None:
     """Initialize request logger from environment.
-    
+
     Call this during startup if REQUEST_LOG is set.
     """
     log_path = os.environ.get("REQUEST_LOG", "")
     if log_path:
         get_request_logger()
+
+
+# ---------------------------------------------------------------------------
+# ASGI middleware
+# ---------------------------------------------------------------------------
+
+def _scope_client_ip(scope: Dict[str, Any]) -> Optional[str]:
+    """Client IP for a raw ASGI scope.
+
+    Honours X-Forwarded-For / X-Real-IP so requests arriving through a
+    reverse proxy are attributed to the original client, mirroring
+    routes._extract_client_ip on the Request object.
+    """
+    for key, value in scope.get("headers") or []:
+        if not isinstance(key, (bytes, bytearray)) or not isinstance(value, (bytes, bytearray)):
+            continue
+        name = bytes(key).lower()
+        if name not in (b"x-forwarded-for", b"x-real-ip"):
+            continue
+        text = bytes(value).decode("latin-1").strip()
+        if not text:
+            continue
+        first = text.split(",")[0].strip()
+        # Strip a trailing :port only on the IPv4 form ("1.2.3.4:5678");
+        # splitting an IPv6 literal like "::1" would mangle it.
+        if first.count(":") == 1 and "." in first:
+            first = first.split(":", 1)[0]
+        return first or None
+    client = scope.get("client")
+    if client and client[0]:
+        return str(client[0])
+    return None
+
+
+class RequestLoggingMiddleware:
+    """Pure-ASGI middleware: one analytics line per HTTP request.
+
+    Sits in front of the whole app so every response is logged exactly once,
+    including the paths a handler-level call site would miss:
+
+    - early-return errors (400 invalid json, 429 rate limited, 503 no keys)
+    - requests for unknown routes (404)
+    - handler exceptions (no response ever started)
+
+    Handlers publish what only they know — provider, model, harness,
+    namespace, request id — on ``request.state`` (the same underlying dict
+    as ``scope["state"]``); this middleware reads it after the response
+    completes.
+
+    Latency spans the full request/response cycle; for SSE streams that is
+    time-to-final-chunk, not time-to-first-byte. ``bytes`` sums the response
+    body chunk sizes ASGI reports.
+
+    Never raises: a logging failure must not affect request handling.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            # WebSocket / lifespan scopes have no request/response pair to log.
+            await self.app(scope, receive, send)
+            return
+
+        started = time.perf_counter()
+        seen: Dict[str, Any] = {"status": None, "bytes": 0, "error": None}
+        # Pre-create the state dict: Starlette's HTTPConnection.state wraps
+        # this exact dict, so handler assignments to request.state land here.
+        state: Dict[str, Any] = scope.setdefault("state", {})
+
+        async def send_wrapper(message: Dict[str, Any]) -> None:
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                seen["status"] = message.get("status")
+            elif mtype == "http.response.body":
+                seen["bytes"] += len(message.get("body") or b"")
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception as e:  # noqa: BLE001 - recorded, then re-raised
+            seen["error"] = f"{type(e).__name__}: {e}"
+            raise
+        finally:
+            try:
+                self._record(scope, state, seen, (time.perf_counter() - started) * 1000.0)
+            except Exception:  # noqa: BLE001 - logging must never break a request
+                pass
+
+    def _record(
+        self,
+        scope: Dict[str, Any],
+        state: Dict[str, Any],
+        seen: Dict[str, Any],
+        latency_ms: float,
+    ) -> None:
+        logger = get_request_logger()
+        if logger is None:
+            return
+
+        entry: Dict[str, Any] = {
+            "provider": state.get("atlas_provider") or "unknown",
+            "client_ip": _scope_client_ip(scope) or "",
+            "latency_ms": round(latency_ms, 2),
+            # A handler that died before responding anything counts as status 0.
+            "status": seen["status"] if seen["status"] is not None else 0,
+            "bytes": seen["bytes"],
+            "endpoint": scope.get("path", ""),
+            "method": scope.get("method", ""),
+        }
+
+        model = state.get("atlas_model")
+        if model:
+            entry["model"] = model
+        harness = state.get("atlas_harness")
+        if harness:
+            entry["harness"] = harness
+        namespace = state.get("atlas_namespace")
+        if namespace:
+            entry["namespace"] = namespace
+        rid = state.get("atlas_request_id")
+        if rid:
+            entry["request_id"] = rid
+        if seen["error"]:
+            entry["error"] = seen["error"][:500]
+
+        logger.log_request(entry)
 
 
 def shutdown_request_logger() -> None:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 import time
 import uuid
+import ipaddress
+import json
 
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -52,8 +54,77 @@ log = get_logger(__name__)
 # Initialize IP rate limiter from environment variables
 _RATE_LIMITER = create_rate_limiter()
 
-router = APIRouter()
+# Admin endpoint rate limiter (stricter than health endpoint)
+_ADMIN_RATE_LIMITER = create_rate_limiter(
+    max_env="ADMIN_RATE_LIMIT_MAX",
+    window_env="ADMIN_RATE_LIMIT_WINDOW",
+    default_max=10,
+    default_window=60,
+)
 
+def _is_loopback_client(request: Request) -> bool:
+    """Check if the client is connecting from loopback (127.0.0.1 or ::1)."""
+    client_host = request.client.host if request.client else ""
+    try:
+        return ipaddress.ip_address(client_host).is_loopback
+    except ValueError:
+        return False
+
+def _require_loopback(request: Request) -> None:
+    """Require that the request comes from a loopback address."""
+    if not _is_loopback_client(request):
+        raise HTTPException(status_code=403, detail="Admin endpoints are loopback-only")
+
+def _admin_rate_limit(request: Request) -> None:
+    """Apply stricter rate limiting to admin endpoints."""
+    client_ip = request.client.host if request.client else "unknown"
+    if not _ADMIN_RATE_LIMITER.allow_request(client_ip):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many admin requests",
+            headers={"Retry-After": "60"},
+        )
+
+from .config import (
+    get_force_default_model,
+    LISTEN_HOST,
+    LISTEN_PORT,
+    MAX_RETRIES,
+    MODEL_CONTEXT_WINDOW,
+    PAYLOAD_DIR,
+    PROVIDER,
+    SAVE_PAYLOAD_FILES,
+    get_chat_url,
+    get_messages_url,
+    get_default_model,
+    get_logger,
+    provider_is_openai_compatible,
+    PER_REQUEST_PROVIDER_ENABLED,
+    PER_REQUEST_MODEL_ENABLED,
+    KEY_AFFINITY_ENABLED,
+    get_provider_config,
+)
+from .circuit import get_circuit_registry
+from .metrics import registry as metrics_registry, record_request, sync_pool_metrics, sync_circuit_metrics
+from .harness_routing import reload as reload_harness_routing, get_route as get_harness_route
+from .transforms import reload as reload_transforms, resolve_selections as _resolve_transforms, apply_pipeline as _apply_transforms
+from .namespaces import registry as _namespaces
+from .proxy import ProxyCore
+from .translation import (
+    prepare_chat_body,
+    prepare_messages_body,
+    openai_response_to_anthropic,
+    openai_sse_to_anthropic_sse,
+    _cache_reasoning_mode,
+)
+from .system_prompt import detect_harness
+from .utils import dumps, loads, request_id, ws_request_id
+from . import prettylog as pl
+from .rate_limit import IPRateLimiter, create_rate_limiter
+
+log = get_logger(__name__)
+
+router = APIRouter()
 
 # Agentic-harness-only endpoints on OpenRouter require a recognized referer.
 # The exact model list changes over time, so instead of enumerating models we
@@ -507,6 +578,33 @@ def _extract_client_ip(request: Request) -> str | None:
     return None
 
 
+def _publish_request_context(
+    request: Request,
+    core: Any,
+    body: Dict[str, Any],
+    default_model: str,
+    harness: Any,
+    ns: Any,
+    rid: str,
+) -> None:
+    """Publish per-request context on request.state for the request logger.
+
+    RequestLoggingMiddleware (request_logger.py) reads these values once the
+    response completes, so the JSONL analytics line carries the real
+    provider/model even on error paths. Safe to call more than once; never
+    raises.
+    """
+    try:
+        state = request.state
+        state.atlas_provider = getattr(core, "provider", PROVIDER)
+        state.atlas_request_id = rid
+        state.atlas_model = body.get("model") or default_model
+        state.atlas_harness = getattr(harness, "name", None)
+        state.atlas_namespace = ns.name if ns is not None else None
+    except Exception:
+        pass
+
+
 @router.get("/")
 async def root(request: Request) -> Dict[str, Any]:
     total_keys = sum(p.pool.stats()["total"] for p in proxies.values())
@@ -530,17 +628,22 @@ async def root(request: Request) -> Dict[str, Any]:
 
 
 @router.get("/health")
-async def health(request: Request) -> Dict[str, Any]:
+async def health(request: Request) -> Any:
     # Rate limiting for health endpoint (DDoS protection)
     client_ip = _extract_client_ip(request)
     if _RATE_LIMITER and client_ip:
         if not _RATE_LIMITER.allow_request(client_ip):
-            return {
-                "status": "rate_limited",
-                "error": "Too many health check requests",
-                "retry_after": 60,
-                "client_ip": "***",  # Masked for privacy
-            }
+            # 429 (not 200) so the request log records the block honestly.
+            return JSONResponse(
+                {
+                    "status": "rate_limited",
+                    "error": "Too many health check requests",
+                    "retry_after": 60,
+                    "client_ip": "***",  # Masked for privacy
+                },
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
     
     total_keys = sum(p.pool.stats()["total"] for p in proxies.values())
     healthy_keys = sum(p.pool.stats()["healthy"] for p in proxies.values())
@@ -677,6 +780,8 @@ async def admin_requests(
     Loopback-only via the dashboard; the proxy data plane is unauthenticated,
     so this must never be exposed externally.
     """
+    _require_loopback(request)
+    _admin_rate_limit(request)
     from . import inspector as _ins
     return JSONResponse(_ins.query(
         provider=provider, status=status, harness=harness, namespace=namespace,
@@ -685,15 +790,19 @@ async def admin_requests(
 
 
 @router.get("/admin/requests/stats")
-async def admin_requests_stats() -> Response:
+async def admin_requests_stats(request: Request) -> Response:
     """Inspector aggregate counts (Feature #10)."""
+    _require_loopback(request)
+    _admin_rate_limit(request)
     from . import inspector as _ins
     return JSONResponse({"status": "ok", **_ins.stats()})
 
 
 @router.get("/admin/requests/{request_id}")
-async def admin_request_detail(request_id: str) -> Response:
+async def admin_request_detail(request: Request, request_id: str) -> Response:
     """Inspector: full record incl. bodies (Feature #10)."""
+    _require_loopback(request)
+    _admin_rate_limit(request)
     from . import inspector as _ins
     row = _ins.get(request_id)
     if row is None:
@@ -705,11 +814,83 @@ async def admin_request_detail(request_id: str) -> Response:
 
 
 @router.delete("/admin/requests")
-async def admin_requests_clear() -> Response:
+async def admin_requests_clear(request: Request) -> Response:
     """Inspector: drop all recorded rows (Feature #10)."""
+    _require_loopback(request)
+    _admin_rate_limit(request)
     from . import inspector as _ins
     n = _ins.clear()
     return JSONResponse({"status": "ok", "cleared": n})
+
+
+@router.get("/admin/request-log")
+async def admin_request_log(
+    request: Request,
+    provider: Optional[str] = None,
+    status: Optional[int] = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> Response:
+    """Inspector: analytics request log (REQUEST_LOG JSONL), newest first.
+
+    Loopback-only via the dashboard; the proxy data plane is unauthenticated,
+    so this must never be exposed externally. Returns status "disabled"
+    (with an empty payload) unless REQUEST_LOG is configured — the same
+    no-op behaviour the middleware itself has.
+    """
+    _require_loopback(request)
+    _admin_rate_limit(request)
+    from .request_logger import RequestInspector, get_request_logger
+
+    empty_stats = {
+        "total_requests": 0, "by_provider": {}, "by_model": {},
+        "status_counts": {}, "avg_latency_ms": 0, "p95_latency_ms": 0,
+    }
+    logger = get_request_logger()
+    if logger is None:
+        return JSONResponse({
+            "status": "disabled", "log_path": "", "total": 0,
+            "limit": limit, "offset": offset,
+            "stats": empty_stats, "entries": [],
+        })
+
+    # Memory-efficient: read only what we need
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
+
+    # Read and filter on the fly to avoid loading entire log into memory
+    entries = []
+    log_path = get_request_logger().log_path
+    with open(log_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+                # Filter early to avoid storing filtered-out entries
+                if provider is not None and entry.get("provider") != provider:
+                    continue
+                if status is not None and entry.get("status") != status:
+                    continue
+                entries.append(entry)
+            except json.JSONDecodeError:
+                continue
+
+    total = len(entries)
+    # Newest first
+    entries = list(reversed(entries))
+    page = entries[offset:offset + limit]
+
+    return JSONResponse({
+        "status": "ok",
+        "log_path": logger.log_path,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "stats": RequestInspector(logger.log_path).get_stats(entries=entries),
+        "entries": page,
+    })
 
 
 @router.get("/health/namespaces")
@@ -1093,6 +1274,8 @@ async def responses_api(request: Request) -> Response:
     # Feature #5: pluggable request transform pipeline (after translation,
     # so transforms always see canonical OpenAI-format messages).
     body = _run_request_transforms(request, body, _harness, rid) or body
+    # Publish provider/model context for the request logger (middleware).
+    _publish_request_context(request, core, body, default_model, _harness, ns, rid)
     stream = bool(body.get("stream", False))
     payload = dumps(body)
     _payload_path = _dump_payload(rid, "", body)
@@ -1474,6 +1657,8 @@ async def chat_completions(request: Request) -> Response:
     body = prepare_chat_body(body, harness=_harness)
     # Feature #5: pluggable request transform pipeline.
     body = _run_request_transforms(request, body, _harness, rid) or body
+    # Publish provider/model context for the request logger (middleware).
+    _publish_request_context(request, core, body, default_model, _harness, ns, rid)
     stream = bool(body.get("stream", False))
     payload = dumps(body)
 
@@ -1599,6 +1784,8 @@ async def messages(request: Request) -> Response:
     _apply_harness_route(body, _harness)
     body = prepare_messages_body(body, harness=_harness) if not is_openai_compat else prepare_chat_body(body, harness=_harness)
     body = _run_request_transforms(request, body, _harness, rid) or body
+    # Publish provider/model context for the request logger (middleware).
+    _publish_request_context(request, core, body, default_model, _harness, ns, rid)
     _is_messages_endpoint = not is_openai_compat
     stream = bool(body.get("stream", False))
     payload = dumps(body)

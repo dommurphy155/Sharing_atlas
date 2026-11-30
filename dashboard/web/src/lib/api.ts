@@ -165,6 +165,19 @@ export const api = {
     return req<any>(`/inspector/requests${qs ? `?${qs}` : ""}`);
   },
   inspectorStats: () => req<any>("/inspector/stats"),
+  // Analytics request log (proxy REQUEST_LOG JSONL) — newest first.
+  inspectorRequestLog: (f: {
+    provider?: string;
+    status?: number;
+    limit?: number;
+    offset?: number;
+  } = {}) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(f))
+      if (v !== undefined && v !== "" && v !== null) p.set(k, String(v));
+    const qs = p.toString();
+    return req<any>(`/inspector/request-log${qs ? `?${qs}` : ""}`);
+  },
   inspectorDetail: (id: string) => req<any>(`/inspector/requests/${encodeURIComponent(id)}`),
   inspectorClear: (password: string) =>
     req<any>("/inspector/requests", {

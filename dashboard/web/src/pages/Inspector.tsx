@@ -44,6 +44,17 @@ export default function Inspector() {
   const [offset, setOffset] = useState(0);
   const LIMIT = 50;
 
+  // Analytics request log (REQUEST_LOG JSONL) — second tab.
+  const [tab, setTab] = useState<"requests" | "log">("requests");
+  const [logRows, setLogRows] = useState<any[]>([]);
+  const [logTotal, setLogTotal] = useState(0);
+  const [logStats, setLogStats] = useState<any>(null);
+  const [logState, setLogState] = useState(""); // "ok" | "disabled"
+  const [logPath, setLogPath] = useState("");
+  const [logLoading, setLogLoading] = useState(false);
+  const [logProvider, setLogProvider] = useState("");
+  const [logStatusFilter, setLogStatusFilter] = useState("");
+
   // Clear dialog
   const [clearPw, setClearPw] = useState("");
   const [clearing, setClearing] = useState(false);
@@ -73,6 +84,30 @@ export default function Inspector() {
     const t = setTimeout(load, q ? 400 : 0);
     return () => clearTimeout(t);
   }, [load]);
+
+  const loadLog = useCallback(async () => {
+    setLogLoading(true);
+    try {
+      const f: any = { limit: 100, offset: 0 };
+      if (logProvider) f.provider = logProvider;
+      if (logStatusFilter) f.status = Number(logStatusFilter);
+      const r = await api.inspectorRequestLog(f);
+      setLogState(r.status || "ok");
+      setLogPath(r.log_path || "");
+      setLogRows(r.entries || []);
+      setLogTotal(r.total ?? 0);
+      setLogStats(r.stats || null);
+      setErr("");
+    } catch (e: any) {
+      setErr(e.message);
+    } finally {
+      setLogLoading(false);
+    }
+  }, [logProvider, logStatusFilter]);
+
+  useEffect(() => {
+    if (tab === "log") loadLog();
+  }, [tab, loadLog]);
 
   async function openDetail(id: string) {
     try {
@@ -152,6 +187,23 @@ export default function Inspector() {
       </Card>
     );
 
+  if (tab === "log")
+    return (
+      <RequestLogView
+        rows={logRows}
+        total={logTotal}
+        stats={logStats}
+        state={logState}
+        logPath={logPath}
+        loading={logLoading}
+        provider={logProvider}
+        setProvider={setLogProvider}
+        statusFilter={logStatusFilter}
+        setStatusFilter={setLogStatusFilter}
+        onTab={setTab}
+      />
+    );
+
   return (
     <>
       <PageHead
@@ -162,6 +214,7 @@ export default function Inspector() {
             : "loading…"
         }
       />
+      <TabBar tab={tab} onTab={setTab} />
 
       <div className="strip">
         {[
@@ -463,5 +516,198 @@ function Body({ label, text }: { label: string; text: string }) {
         {pretty}
       </pre>
     </div>
+  );
+}
+
+function TabBar({
+  tab,
+  onTab,
+}: {
+  tab: string;
+  onTab: (v: "requests" | "log") => void;
+}) {
+  return (
+    <div className="row tight" style={{ marginBottom: 12 }}>
+      <button
+        className={`btn btn-sm${tab === "requests" ? " btn-primary" : ""}`}
+        onClick={() => onTab("requests")}
+      >
+        Recorded requests
+      </button>
+      <button
+        className={`btn btn-sm${tab === "log" ? " btn-primary" : ""}`}
+        onClick={() => onTab("log")}
+      >
+        Analytics log
+      </button>
+    </div>
+  );
+}
+
+function RequestLogView({
+  rows,
+  total,
+  stats,
+  state,
+  logPath,
+  loading,
+  provider,
+  setProvider,
+  statusFilter,
+  setStatusFilter,
+  onTab,
+}: {
+  rows: any[];
+  total: number;
+  stats: any;
+  state: string;
+  logPath: string;
+  loading: boolean;
+  provider: string;
+  setProvider: (v: string) => void;
+  statusFilter: string;
+  setStatusFilter: (v: string) => void;
+  onTab: (v: "requests" | "log") => void;
+}) {
+  const disabled = state === "disabled";
+  const statusCounts: Record<string, number> = stats?.status_counts || {};
+  const errorTotal = Object.entries(statusCounts)
+    .filter(([k]) => Number(k) >= 400)
+    .reduce((a, [, v]) => a + (v as number), 0);
+
+  return (
+    <>
+      <PageHead
+        title="Request Inspector — analytics log"
+        sub={
+          disabled
+            ? "request logging is off — set REQUEST_LOG on the proxy to enable it"
+            : `${fmt(total)} entries · ${logPath}`
+        }
+      />
+      <TabBar tab="log" onTab={onTab} />
+
+      {disabled ? (
+        <Card title="Analytics log" sub="every request, logged once">
+          <Empty>
+            Disabled. The proxy writes one JSONL line per request when
+            REQUEST_LOG is set (see proxy/.env.example). Set it, restart the
+            proxy, and this tab fills in automatically.
+          </Empty>
+        </Card>
+      ) : (
+        <>
+          <div className="strip">
+            {[
+              ["Entries", fmt(stats?.total_requests ?? total)],
+              ["Errors", fmt(errorTotal)],
+              ["Avg latency", stats ? secs(stats.avg_latency_ms) : "—"],
+              ["p95 latency", stats ? secs(stats.p95_latency_ms) : "—"],
+              ["Providers", fmt(Object.keys(stats?.by_provider || {}).length)],
+            ].map(([l, v]) => (
+              <div className="strip-item" key={l}>
+                <div className="strip-label">{l}</div>
+                <div className="strip-value">{v}</div>
+              </div>
+            ))}
+          </div>
+
+          <Card
+            title="Log entries"
+            sub="newest first · provider, model, status, latency, bytes"
+            link={
+              <div
+                className="row tight"
+                style={{ marginLeft: "auto", flexWrap: "wrap", gap: 6 }}
+              >
+                <select
+                  className="input"
+                  style={{ width: 130, padding: "3px 8px", fontSize: 12 }}
+                  value={provider}
+                  onChange={(e) => setProvider(e.target.value)}
+                >
+                  {PROVIDERS.map((p) => (
+                    <option key={p} value={p}>
+                      {p || "all providers"}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="input"
+                  style={{ width: 120, padding: "3px 8px", fontSize: 12 }}
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                >
+                  <option value="">any status</option>
+                  <option value="200">200 ok</option>
+                  <option value="429">429 rate limit</option>
+                  <option value="404">404 not found</option>
+                  <option value="500">500 server</option>
+                </select>
+              </div>
+            }
+          >
+            {loading && !rows.length ? (
+              <div className="skeleton" style={{ height: 200 }} />
+            ) : rows.length ? (
+              <div className="table-wrap" style={{ maxHeight: 520 }}>
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Method</th>
+                      <th>Endpoint</th>
+                      <th>Provider</th>
+                      <th>Model</th>
+                      <th className="num">Status</th>
+                      <th className="num">Latency</th>
+                      <th className="num">Bytes</th>
+                      <th>Client IP</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((e, i) => (
+                      <tr key={`${e.request_id || e.timestamp}-${i}`}>
+                        <td
+                          className="mono"
+                          style={{ color: "var(--text-3)", fontSize: 11 }}
+                        >
+                          {clock(e.timestamp)}
+                        </td>
+                        <td className="mono" style={{ fontSize: 11 }}>
+                          {e.method}
+                        </td>
+                        <td className="mono" style={{ fontSize: 11 }}>
+                          {e.endpoint}
+                        </td>
+                        <td style={{ color: "var(--text-3)" }}>
+                          {e.provider || "—"}
+                        </td>
+                        <td className="mono" style={{ fontSize: 11 }}>
+                          {e.model || "—"}
+                        </td>
+                        <td className="num">
+                          <Badge tone={statusTone(e.status)}>{e.status}</Badge>
+                        </td>
+                        <td className="num">{secs(e.latency_ms)}</td>
+                        <td className="num">{fmt(e.bytes)}</td>
+                        <td
+                          className="mono"
+                          style={{ fontSize: 11, color: "var(--text-3)" }}
+                        >
+                          {e.client_ip || "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <Empty>No log entries match these filters</Empty>
+            )}
+          </Card>
+        </>
+      )}
+    </>
   );
 }

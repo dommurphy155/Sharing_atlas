@@ -18,12 +18,20 @@ router = APIRouter(prefix="/api", tags=["system"])
 def overview(request: Request) -> dict:
     require_session(request)
     log_service.poll()
-    live = proxy_client.live_summary()
+    # proxy_client returns None when the proxy is unreachable — never chain
+    # .get()/[] onto it (that 500s the Overview page, the post-login landing
+    # route, on every proxy restart).
+    live = proxy_client.live_summary() or {}
     cfg = config_service.resolved()
     rt = runtime_service.status()
     rp = config_service.read_runtime_provider()
 
-    detail = proxy_client.key_health().get("keys", []) or []
+    # GET /health/keys nests per-key rows under providers.<name>.keys; there
+    # is no top-level "keys" array. Flatten across providers.
+    health = proxy_client.key_health() or {}
+    detail = [
+        k for p in health.get("providers", {}).values() for k in p.get("keys", [])
+    ]
     latencies = [d.get("last_latency_ms") for d in detail if d.get("last_latency_ms")]
     avg_latency = round(sum(latencies) / len(latencies), 1) if latencies else None
 
@@ -38,7 +46,7 @@ def overview(request: Request) -> dict:
         "config": cfg,
         "runtime_provider": rp,
         "metrics": {
-            "active_requests": live["keys"]["in_flight"],
+            "active_requests": (live.get("keys") or {}).get("in_flight", 0),
             "total_requests": total_req,
             "avg_latency_ms": avg_latency,
             "error_rate_pct": error_rate,
@@ -61,7 +69,7 @@ def system_status(request: Request) -> dict:
         "runtime": runtime_service.status(),
         "proxy": proxy_client.health() or {"status": "unreachable"},
         "proxy_unit": unit,
-        "dashboard_unit": system_service.unit_status(system_service.DASHBOARD_SERVICE),
+        "dashboard_unit": system_service.dashboard_unit_status(),
         "process": system_service.process_info(unit.get("pid", 0)),
         "version": system_service.version_info(),
         "health": system_service.health_checks(),

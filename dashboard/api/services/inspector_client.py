@@ -58,5 +58,24 @@ def detail(request_id: str) -> dict | None:
     return _get(f"/admin/requests/{request_id}")
 
 
+def request_log(
+    *,
+    provider: str | None = None,
+    status: int | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict | None:
+    """Analytics request log (proxy REQUEST_LOG JSONL).
+
+    Returns {"status": "disabled", ...} when the proxy runs without
+    REQUEST_LOG — the caller should render an explicit "disabled" note.
+    """
+    params = {k: v for k, v in {
+        "provider": provider, "status": status,
+        "limit": limit, "offset": offset,
+    }.items() if v is not None}
+    return _get("/admin/request-log", params=params)
+
+
 def clear() -> dict | None:
     return _delete("/admin/requests")

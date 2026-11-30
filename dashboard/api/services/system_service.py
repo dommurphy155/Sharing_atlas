@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List
@@ -104,8 +105,166 @@ def proxy_unit_status() -> Dict[str, Any]:
     }
 
 
+def dashboard_process_pids() -> List[int]:
+    """PIDs of the running dashboard process, found by cmdline (not systemd).
+
+    A dashboard started outside the supervisor — a bare ``python -m
+    dashboard.api.main`` — has no unit, so the System page's buttons must be
+    able to manage the process directly or they 502 on this install.
+    """
+    rc, out = _run(["pgrep", "-f", "dashboard.api.main"])
+    if rc != 0 or not out:
+        return []
+    return [int(p) for p in out.split() if p.isdigit()]
+
+
+# Detached helper for the two actions that must survive our own exit:
+# a dashboard cannot spawn its successor while it still holds :8080, and a
+# stop/restart response has to flush before the process dies. This child
+# waits for the port, stops every matching pid, and (on restart) starts a
+# fresh server. Fixed argv; no user input ever reaches it.
+_DASHBOARD_HELPER = r"""
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+REPO, ACTION = sys.argv[1], sys.argv[2]
+PORT = os.environ.get("DASHBOARD_PORT", "8080")
+SELF = "dashboard.api.main"
+
+
+def _pids() -> list:
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            cmd = open("/proc/" + pid + "/cmdline", "rb").read().decode(
+                errors="replace")
+        except OSError:
+            continue
+        if SELF in cmd:
+            out.append(int(pid))
+    return out
+
+
+def _port_free(timeout: float = 25.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            urllib.request.urlopen("http://127.0.0.1:" + PORT + "/",
+                                   timeout=1)
+            time.sleep(0.3)
+        except urllib.error.HTTPError:
+            time.sleep(0.3)  # answering while draining
+        except Exception:
+            return True
+    return False
+
+
+time.sleep(1.0)  # let the triggering request finish flushing its response
+for pid in _pids():
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+_port_free()
+for pid in _pids():
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+if ACTION == "restart":
+    with open(os.path.join(REPO, "data", "dashboard.log"), "a",
+              buffering=1) as log:
+        subprocess.Popen(
+            [sys.executable, "-m", "dashboard.api.main"],
+            cwd=REPO, env=dict(os.environ),
+            stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+"""
+
+
 def dashboard_action(action: str) -> Dict[str, Any]:
-    return _systemctl(DASHBOARD_SERVICE, action)
+    """Drive the dashboard through the supervisor that ACTUALLY owns it.
+
+    Keep the systemd path when the unit is genuinely live; this install runs
+    the dashboard as a bare process (no atlas-dashboard.service unit exists),
+    and the previous hard ``systemctl`` call made every dashboard button on
+    the System page fail with "action failed" even though the process was
+    plainly running and answerable on :8080.
+    """
+    if action not in ALLOWED:
+        return {"ok": False, "message": f"action not allowed: {action}"}
+
+    unit = unit_status(DASHBOARD_SERVICE)
+    unit_live = unit.get("loaded") and unit.get("active") == "active"
+
+    if unit_live:
+        return _systemctl(DASHBOARD_SERVICE, action)
+
+    if action == "start":
+        pids = dashboard_process_pids()
+        if pids:
+            return {"ok": True,
+                    "message": f"already running (pid {pids[0]})",
+                    "supervisor": "bare process"}
+        # The dashboard IS this API: an API that is down cannot start itself.
+        return {"ok": False,
+                "message": "dashboard is down — start it from the shell: "
+                           "python -m dashboard.api.main"}
+
+    if action == "stop" and not dashboard_process_pids():
+        return {"ok": True, "message": "already stopped"}
+
+    rc, out = _run([sys.executable, "-c", _DASHBOARD_HELPER, str(ATLAS_ROOT),
+                    action], timeout=30.0)
+    return {"ok": rc == 0,
+            "message": (out or f"{action} scheduled via detached helper"
+                        ).strip(),
+            "supervisor": "bare process"}
+
+
+def dashboard_unit_status() -> Dict[str, Any]:
+    """Status of the dashboard under whatever supervisor actually owns it.
+
+    Same contract as proxy_unit_status: reachability is authoritative, the
+    supervisor is metadata. A bare-process dashboard has no unit, so the old
+    plain systemctl read reported it "unknown" on the System page while it
+    was answering on :8080.
+    """
+    unit = unit_status(DASHBOARD_SERVICE)
+    pids = dashboard_process_pids()
+    reachable = bool(pids)
+
+    if unit.get("active") == "active":
+        return {**unit, "supervisor": "systemd", "reachable": reachable}
+    if pids:
+        return {
+            "unit": "dashboard.api.main",
+            "active": "active",
+            "sub": f"unmanaged process (pid {pids[0]}, answering on the dashboard port)",
+            "pid": pids[0],
+            "since": "",
+            "loaded": False,
+            "supervisor": "bare process",
+            "reachable": reachable,
+        }
+    return {
+        "unit": "dashboard.api.main",
+        "active": "inactive",
+        "sub": "no unit, no process",
+        "pid": 0,
+        "since": "",
+        "loaded": False,
+        "supervisor": "none",
+        "reachable": False,
+    }
 
 
 def unit_status(unit: str) -> Dict[str, Any]:
@@ -324,7 +483,7 @@ def diagnostics() -> Dict[str, Any]:
     return {
         "version": version_info(),
         "proxy_unit": proxy_unit_status(),
-        "dashboard_unit": unit_status(DASHBOARD_SERVICE),
+        "dashboard_unit": dashboard_unit_status(),
         "proxy": proxy_client.health(),
         "health": health_checks(),
         "env_file": str(ENV_FILE),

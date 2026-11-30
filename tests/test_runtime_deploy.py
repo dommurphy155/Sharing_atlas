@@ -115,27 +115,27 @@ class TestGeneratedUnitCarriesTheFeatureFlags:
     def _unit_text(self, tmp_path) -> str:
         """Genereer de unit en lees hem terug uit een TIJDELIJKE map.
 
-        SystemdUserRuntime.install() schrijft naar
-        ``Path.home()/.config/systemd/user/<unit>`` — dat is de ECHTE,
-        geladen systemd-unit. Een test die dat aanroept overschrijft de live
-        installatie. Deze test deed dat, en clobberde de werkende unit met
-        /fake-paden terwijl hij groen was; de proxy bleef draaien uit
-        systemd's in-memory kopie, dus het levensgevaarpaste bij de volgende
-        daemon-reload of reboot. Daarom: home() naar tmp_path, en nergens
-        anders schrijven.
+        SystemdUserRuntime.install() schrijft standaard naar
+        ``Path.home()/.config/systemd/user/<unit>`` — de ECHTE, geladen
+        systemd-unit. De constructor neemt expliciet ``unit_dir``; hier wordt
+        die naar tmp_path gezet, zodat de test de live installatie per
+        constructie niet kan raken. Daarvóór moest het ``Path.home()``
+        monkeypatchen, en toen die patch per ongeluk wegviel installeerde de
+        test een /fake-unit over de werkende — dat was de bug die deze
+        aanpak heeft veroorzaakt.
 
-        De /fake-paden hier zijn expres niet-bestaand: ze mogen de echte
-        installatie nooit raken.
+        De /fake-paden in repo_root/venv zijn expres niet-bestaand: ze mogen
+        de echte installatie nooit raken.
         """
         from bin.runtime import SystemdUserRuntime
         env = rt.detect_env("nope-does-not-exist.service")
         r = SystemdUserRuntime(env, Path("/fake/root"), "atlas-proxy.service",
-                               Path("/fake/.venv/bin/python"))
-        with patch.object(Path, "home", return_value=tmp_path), \
-             patch.object(rt, "_run_quiet", lambda *a, **k: None):
+                               Path("/fake/.venv/bin/python"),
+                               unit_dir=tmp_path / "systemd" / "user")
+        with patch.object(rt, "_run_quiet", lambda *a, **k: None):
             r.install()
-        written = tmp_path / ".config" / "systemd" / "user" / "atlas-proxy.service"
-        return written.read_text(encoding="utf-8")
+        return (tmp_path / "systemd" / "user" / "atlas-proxy.service").read_text(
+            encoding="utf-8")
 
     def test_per_request_flags_are_in_the_unit(self, tmp_path):
         text = self._unit_text(tmp_path)
@@ -151,13 +151,15 @@ class TestGeneratedUnitCarriesTheFeatureFlags:
     def test_writes_only_inside_the_given_home(self, tmp_path):
         """De wacht die hier miste.
 
-        install() schrijft standaard naar de ECHTE user-unit. Deze test drijft
-        home() naar tmp_path, maar de bewaking hieronder pakt het op als die
-        patch ooit weggaat: dan draait de test groen en staat er een /fake-unit
-        in de live systemd-map, die pas breekt bij de volgende daemon-reload.
+        De constructor neemt expliciet ``unit_dir``. Zonder die parameter was
+        de enige manier om install() te testen ``Path.home()`` te patchen, en
+        toen die patch wegviel installeerde de test een /fake-unit over de
+        live installatie terwijl hij nog steeds GROEN bleef — de schade kwam
+        pas boven water bij de volgende daemon-reload. Deze test pakt beide
+        kanten op: niks buiten tmp_path, en niks in de live unit.
         """
         self._unit_text(tmp_path)
-        produced = tmp_path / ".config" / "systemd" / "user" / "atlas-proxy.service"
+        produced = tmp_path / "systemd" / "user" / "atlas-proxy.service"
         assert produced.is_file()
 
         # Buiten tmp_path mag niks zijn weggeschreven.

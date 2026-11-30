@@ -60,6 +60,30 @@ def inspector_stats(request: Request) -> dict:
     return data
 
 
+@router.get("/inspector/request-log")
+def request_log(
+    request: Request,
+    provider: Optional[str] = None,
+    status: Optional[int] = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict:
+    """Analytics request log (proxy REQUEST_LOG JSONL), newest first.
+
+    Read-only like the rest of the inspector surface. When the proxy runs
+    without REQUEST_LOG the payload comes back with status "disabled" and
+    empty entries — surfaced to the user, not hidden.
+    """
+    require_session(request)
+    rate_limit(request, 60, window=60)
+    data = inspector_client.request_log(
+        provider=provider, status=status, limit=limit, offset=offset,
+    )
+    if data is None:
+        raise _unreachable()
+    return data
+
+
 @router.get("/inspector/requests/{request_id}")
 def request_detail(request: Request, request_id: str) -> dict:
     require_session(request)

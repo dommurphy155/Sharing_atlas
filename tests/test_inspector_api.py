@@ -213,14 +213,86 @@ class TestClearIsGated:
         clear_mock.assert_not_called()
 
 
+class TestRequestLogContract:
+    """The Inspector "Analytics log" tab reads r.status / r.stats /
+    r.entries / r.total; they must survive the passthrough."""
+
+    LOG_SHAPE = {
+        "status": "ok",
+        "log_path": "/root/atlas/data/proxy_data/requests.jsonl",
+        "total": 2,
+        "limit": 100,
+        "offset": 0,
+        "stats": {
+            "total_requests": 2, "by_provider": {"openrouter": 2},
+            "by_model": {"m": 2}, "status_counts": {"200": 2},
+            "avg_latency_ms": 4.0, "p95_latency_ms": 6.0,
+        },
+        "entries": [
+            {"timestamp": 1795935000, "provider": "openrouter", "status": 200,
+             "latency_ms": 6.0, "bytes": 252, "endpoint": "/v1/messages",
+             "method": "POST", "client_ip": "127.0.0.1",
+             "model": "openrouter/stub-model"},
+            {"timestamp": 1795934900, "provider": "openrouter", "status": 200,
+             "latency_ms": 2.0, "bytes": 100, "endpoint": "/health",
+             "method": "GET", "client_ip": "127.0.0.1"},
+        ],
+    }
+
+    def test_entries_and_stats_pass_through_unchanged(self):
+        with patch.object(ir, "require_session"), \
+             patch.object(ir, "rate_limit"), \
+             patch.object(inspector_client, "request_log", return_value=self.LOG_SHAPE):
+            out = ir.request_log(_fake_request())
+        assert out is self.LOG_SHAPE
+        row = out["entries"][0]
+        for key in ("provider", "model", "status", "latency_ms", "bytes",
+                    "endpoint", "method", "client_ip", "timestamp"):
+            assert key in row, key
+        assert "total_requests" in out["stats"]
+
+    def test_filters_reach_the_client(self):
+        with patch.object(ir, "require_session"), \
+             patch.object(ir, "rate_limit"), \
+             patch.object(inspector_client, "request_log",
+                          return_value=self.LOG_SHAPE) as m:
+            ir.request_log(_fake_request(), provider="openrouter", status=200,
+                           limit=25, offset=25)
+        assert m.call_args.kwargs == {
+            "provider": "openrouter", "status": 200, "limit": 25, "offset": 25,
+        }
+
+    def test_disabled_payload_is_passed_through_not_hidden(self):
+        disabled = dict(self.LOG_SHAPE, status="disabled", entries=[], total=0)
+        with patch.object(ir, "require_session"), \
+             patch.object(ir, "rate_limit"), \
+             patch.object(inspector_client, "request_log", return_value=disabled):
+            out = ir.request_log(_fake_request())
+        # The UI must see "disabled" so it can tell the user to set REQUEST_LOG.
+        assert out["status"] == "disabled"
+        assert out["entries"] == []
+
+    def test_proxy_down_raises_503(self):
+        with patch.object(ir, "require_session"), \
+             patch.object(ir, "rate_limit"), \
+             patch.object(inspector_client, "request_log", return_value=None):
+            try:
+                ir.request_log(_fake_request())
+            except HTTPException as e:
+                assert e.status_code == 503
+            else:
+                raise AssertionError("expected HTTPException(503)")
+
+
 class TestRoutesAreMountedUnderApi:
     """api.ts prepends /api; the router prefix must agree."""
 
     def test_router_prefix_is_api(self):
         assert ir.router.prefix == "/api"
 
-    def test_all_four_paths_exist(self):
+    def test_all_paths_exist(self):
         paths = {r.path for r in ir.router.routes}
         assert "/api/inspector/requests" in paths
         assert "/api/inspector/stats" in paths
         assert "/api/inspector/requests/{request_id}" in paths
+        assert "/api/inspector/request-log" in paths
