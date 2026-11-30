@@ -37,6 +37,9 @@ const stateTone = (s: string): any => {
 export default function Keypool() {
   const [d, setD] = useState<any>(null);
   const [err, setErr] = useState("");
+  // /keys/utilisation — session-busiest keys, joined on pool index + live
+  // health. The client call existed with no consumer.
+  const [util, setUtil] = useState<any[]>([]);
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<"all" | "healthy" | "cooling" | "disabled">("all");
   const [sel, setSel] = useState<Set<string>>(new Set());
@@ -54,6 +57,12 @@ export default function Keypool() {
     try {
       setD(await api.keysPage(page * PAGE, PAGE));
       setErr("");
+      try {
+        const u = await api.keyUtilisation();
+        setUtil(u.keys || []);
+      } catch {
+        /* utilisation is enrichment — the table must not fail without it */
+      }
     } catch (e: any) {
       setErr(e.message);
     }
@@ -281,6 +290,41 @@ export default function Keypool() {
           <Empty>No keys match this filter</Empty>
         )}
       </Card>
+
+      {util.length > 0 && (
+        <Card
+          title="Busiest keys (session)"
+          sub="per-key request counts joined to live pool health"
+          style={{ marginTop: 12 }}
+        >
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Key</th>
+                  <th>State</th>
+                  <th className="num">Requests</th>
+                  <th className="num">Errors</th>
+                  <th className="num">Latency</th>
+                </tr>
+              </thead>
+              <tbody>
+                {util.map((k) => (
+                  <tr key={k.index}>
+                    <td className="mono" style={{ fontSize: 11 }}>
+                      {k.masked}
+                    </td>
+                    <td style={{ color: "var(--text-3)" }}>{k.state}</td>
+                    <td className="num">{fmt(k.requests)}</td>
+                    <td className="num">{k.errors}</td>
+                    <td className="num">{secs(k.last_latency_ms)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
 
       {modal === "import" && (
         <Modal
