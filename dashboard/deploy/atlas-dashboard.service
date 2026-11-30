@@ -7,24 +7,21 @@ Wants=network-online.target
 # it most). It talks to the proxy over HTTP and reports it as unreachable.
 
 # --- INSTALL PATHS -----------------------------------------------------------
-# Every path below is specific to this checkout. This unit ships with the repo
-# and is installed verbatim, so the paths must match the install root. The
-# previous copy was written for a /root/atlas install and therefore failed on
-# any other root with 203/EXEC or "WorkingDirectory not found" — the failure is
-# loud at least, but it looked like a broken unit rather than a wrong path.
-# Adjust these if the repo is not at /home/x/Projects/Sharing_atlas.
+# These paths are home-relative examples for a checkout named Sharing_atlas.
+# Adjust them if the repository lives elsewhere; `atlas install` generates a
+# unit using the active checkout's actual paths.
 
 [Service]
 Type=simple
-WorkingDirectory=/home/x/Projects/Sharing_atlas
-ExecStart=/home/x/Projects/Sharing_atlas/.venv/bin/python -m dashboard.api.main
+WorkingDirectory=%h/Sharing_atlas
+ExecStart=%h/Sharing_atlas/.venv/bin/python -m dashboard.api.main
 Restart=always
 RestartSec=3
 
 # Bind to loopback: nginx is the only way in, TLS terminates there.
 # Set DASHBOARD_HOST=0.0.0.0 only for a trusted LAN, never for the internet.
 # DASHBOARD_PORT is read from .env (set via 'atlas dashboard change-port')
-EnvironmentFile=/home/x/Projects/Sharing_atlas/.env
+EnvironmentFile=%h/Sharing_atlas/.env
 Environment=DASHBOARD_HOST=127.0.0.1
 Environment=DASHBOARD_ALLOWED_HOSTS=SERVER_HOST,localhost,127.0.0.1
 Environment=DASHBOARD_PUBLIC_TLS=1
@@ -42,26 +39,25 @@ PrivateTmp=yes
 # Protect system directories
 ProtectSystem=strict
 
-# ProtectHome=read-only is only safe when the repo lives under /root: on this
-# checkout the repo IS under $HOME, so read-only would make the venv exec fail
-# with 203/EXEC and would block every write into data/. The repo stays writable
-# and the protection is expressed as an explicit whitelist instead:
-#   ReadOnlyPaths below covers the code tree (settings must be changed via
-#   'atlas dashboard change-port', not by editing .env from a shell), and
-#   ReadWritePaths enumerates the two directories that are actually written.
+# ProtectHome=read-only would hide a checkout beneath the user's home. Keep the
+# home tree accessible and express the needed restrictions with explicit
+# ReadOnlyPaths and ReadWritePaths entries instead:
+#   ReadOnlyPaths covers the code tree (settings should be changed through the
+#   dashboard, not by editing .env from a shell).
+#   ReadWritePaths lists the directories the service needs to update.
 ProtectHome=no
 
 # Read-only paths (code)
-ReadOnlyPaths=/home/x/Projects/Sharing_atlas
+ReadOnlyPaths=%h/Sharing_atlas
 
 # Writable only where needed: the dashboard's own DB + backups, and the logs
 # it appends to. The proxy's runtime state lives under data/ and is covered by
 # the same tree.
-ReadWritePaths=/home/x/Projects/Sharing_atlas/data \
-               /home/x/Projects/Sharing_atlas/proxy/logs
+ReadWritePaths=%h/Sharing_atlas/data \
+               %h/Sharing_atlas/proxy/logs
 
 # Drop capabilities we don't need. The old list (DAC_OVERRIDE, SETGID, SETUID)
-# existed only to let it write into a /root tree that ProtectHome had just made
+# existed only to permit writes when home protection made the checkout read-only
 # read-only — with ProtectHome=no that need is gone, so all of them go.
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -81,8 +77,8 @@ RestrictSUIDSGID=yes
 LimitNOFILE=4096
 TasksMax=256
 
-StandardOutput=append:/home/x/Projects/Sharing_atlas/data/dashboard.log
-StandardError=append:/home/x/Projects/Sharing_atlas/data/dashboard.log
+StandardOutput=append:%h/Sharing_atlas/data/dashboard.log
+StandardError=append:%h/Sharing_atlas/data/dashboard.log
 
 # WantedBy=default.target: this is a *user* unit (systemctl --user), and
 # multi-user.target is a system target that a user service does not reach —

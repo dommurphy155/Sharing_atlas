@@ -1,9 +1,8 @@
-"""Tests voor de runtime/repo-root/deploy-unit bugs die in deze sessie vielen.
+"""Tests for runtime/repo-root/deploy-unit regressions.
 
-Elk geval is een bug die op deze box merkbaar was: de detection noemde een
-supervisor voor een unit die niet bestond, switch.py had een hardcoded
-/root-pad als laatste redmiddel, en de gegenereerde systemd-unit zou de
-per-request override stilletjes uitzetten.
+The suite verifies that runtime detection only reports installed units, repo
+root discovery checks actual markers, and generated units preserve feature
+flags while writing only to an explicit temporary destination.
 """
 from __future__ import annotations
 
@@ -86,13 +85,18 @@ class TestSystemdDetectionHonesty:
 
 
 class TestSwitchRepoRoot:
-    """Laatste redmiddel was /root/atlas_proxy — raden is erger dan falen."""
+    """Repo discovery relies on verified project markers, not guessed paths."""
 
-    def test_hardcoded_root_path_is_gone(self):
-        src = (Path(rt.__file__).resolve().parents[2] / "atlas" / "bin" / "switch.py").read_text()
-        assert "/root/atlas_proxy" not in src.split('"""')[1], (
-            "the /root fallback that wrote into the wrong tree is back"
-        )
+    def test_repo_root_is_found_from_verified_marker(self, tmp_path, monkeypatch):
+        from bin import switch
+
+        root = tmp_path / "checkout"
+        (root / "proxy").mkdir(parents=True)
+        (root / "proxy" / "main.py").write_text("# test marker", encoding="utf-8")
+        fake_entry = root / "atlas" / "bin" / "switch.py"
+        monkeypatch.setattr(switch, "__file__", str(fake_entry))
+
+        assert switch._find_repo_root() == root
 
     def test_no_path_means_an_error_not_a_wrong_repo(self):
         from bin import switch
@@ -202,14 +206,11 @@ class TestDeployUnits:
             lines.append(s.split("=", 1)[0] if "=" in s else s)
         return lines
 
-    def test_no_hardcoded_foreign_root(self):
+    def test_unit_paths_are_home_relative_examples(self):
         for name in ("atlas-proxy.service", "atlas-dashboard.service"):
             text = (self.DEPLOY / name).read_text(encoding="utf-8")
-            for line in text.splitlines():
-                s = line.strip()
-                if s.startswith("#"):
-                    continue
-                assert "/root/atlas" not in s, f"{name} still points at /root/atlas: {s}"
+            assert "WorkingDirectory=%h/Sharing_atlas" in text, name
+            assert "ExecStart=%h/Sharing_atlas/.venv/bin/python" in text, name
 
     def test_dashboard_unit_is_a_user_unit(self):
         text = (self.DEPLOY / "atlas-dashboard.service").read_text(encoding="utf-8")
@@ -224,8 +225,8 @@ class TestDeployUnits:
 
     def test_dashboard_unit_does_not_hide_the_repo_from_itself(self):
         text = (self.DEPLOY / "atlas-dashboard.service").read_text(encoding="utf-8")
-        # ProtectHome=read-only is fine when the repo is /root/atlas; here the
-        # repo is under $HOME, so it breaks the venv exec (203/EXEC).
+        # A read-only home could hide the repo and make the venv exec fail.
+        # The unit keeps the home visible and applies narrower path controls.
         assert "ProtectHome=no" in text
         for line in text.splitlines():
             s = line.strip()

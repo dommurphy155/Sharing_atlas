@@ -79,19 +79,19 @@ tags = ["key", "aws"]
 [[rules]]
 id = "home-directory-path"
 description = "Linux home directory paths"
-regex = "/home/[^/]+/"
+regex = "/home[/][^/]+[/]"
 tags = ["path", "private"]
 
 [[rules]]
 id = "root-directory-path"
 description = "Root directory paths"
-regex = "/root/"
+regex = "/root[/]"
 tags = ["path", "private"]
 
 [[rules]]
 id = "macos-home-path"
 description = "macOS home directory paths"
-regex = "/Users/[^/]+/"
+regex = "/Users[/][^/]+[/]"
 tags = ["path", "private"]
 
 [[rules]]

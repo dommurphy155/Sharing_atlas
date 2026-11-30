@@ -34,7 +34,7 @@ def _find_repo_root() -> Path:
     """Walk up from this file to find the proxy repo, like atlas CLI does.
 
     Falls back to candidate locations that are checked for real, instead of a
-    hardcoded `/root/atlas_proxy`. That old fallback was itself the bug it was
+    fixed absolute path. That old fallback was itself the bug it was
     written to fix: invoking switch.py from a clone that does not sit above this
     file (a copied tree, a symlinked entry point, a source install) silently
     pointed every derived path — .cache, runtime_provider.json — at a path that

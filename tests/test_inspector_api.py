@@ -19,21 +19,21 @@ from fastapi import HTTPException  # noqa: E402
 from api.routers import inspector as ir  # noqa: E402
 from api.services import inspector_client  # noqa: E402
 
-# The exact shapes the live proxy returned on 2026-11-29, captured from
-# curl and kept here so the page cannot silently drift from the API.
+# Representative sanitized response shapes pin the API contract without
+# depending on data from a running proxy or a particular machine.
 LIST_SHAPE = {
     "total": 1,
     "limit": 50,
     "offset": 0,
     "items": [{
-        "request_id": "faf509740dae41e0",
-        "ts": 1795930787.99,
+        "request_id": "test-request-001",
+        "ts": 1700000000.0,
         "provider": "nvidia",
         "endpoint": "completions",
         "model": "openrouter/qwen-qwen2-5-32b-instruct",
         "harness": "claude_code",
         "namespace": None,
-        "affinity_id": "session-final",
+        "affinity_id": "test-affinity",
         "key_index": 0,
         "status": 404,
         "latency_ms": 90.2,
@@ -51,7 +51,7 @@ STATS_SHAPE = {
     "ring_size": 0,
     "ring_capacity": 1000,
     "keep_responses": False,
-    "db": "/home/x/Projects/Sharing_atlas/data/proxy_data/requests.db",
+    "db": "data/proxy_data/requests.db",
     "db_available": True,
     "total": 1,
     "by_provider": {"nvidia": 1},
@@ -59,7 +59,7 @@ STATS_SHAPE = {
 }
 
 DETAIL_SHAPE = {
-    "request_id": "faf509740dae41e0",
+    "request_id": "test-request-001",
     "provider": "nvidia",
     "status": 404,
     "request_body": '{"model":"m","messages":[]}',
@@ -80,7 +80,7 @@ class TestListContract:
              patch.object(inspector_client, "requests", return_value=LIST_SHAPE):
             out = ir.list_requests(_fake_request())
         assert out is LIST_SHAPE
-        assert out["items"][0]["request_id"] == "faf509740dae41e0"
+        assert out["items"][0]["request_id"] == "test-request-001"
         # Fields the table columns bind to.
         row = out["items"][0]
         for key in ("provider", "model", "harness", "namespace", "key_index",
@@ -143,7 +143,7 @@ class TestDetailContract:
         with patch.object(ir, "require_session"), \
              patch.object(ir, "rate_limit"), \
              patch.object(inspector_client, "detail", return_value=DETAIL_SHAPE):
-            out = ir.request_detail(_fake_request(), "faf509740dae41e0")
+            out = ir.request_detail(_fake_request(), "test-request-001")
         assert out["request_body"] == '{"model":"m","messages":[]}'
         # None is a real value: the page shows "not retained", not a crash.
         assert out["response_body"] is None
@@ -219,7 +219,7 @@ class TestRequestLogContract:
 
     LOG_SHAPE = {
         "status": "ok",
-        "log_path": "/root/atlas/data/proxy_data/requests.jsonl",
+        "log_path": "data/proxy_data/requests.jsonl",
         "total": 2,
         "limit": 100,
         "offset": 0,
@@ -229,11 +229,11 @@ class TestRequestLogContract:
             "avg_latency_ms": 4.0, "p95_latency_ms": 6.0,
         },
         "entries": [
-            {"timestamp": 1795935000, "provider": "openrouter", "status": 200,
+            {"timestamp": 1700000100, "provider": "openrouter", "status": 200,
              "latency_ms": 6.0, "bytes": 252, "endpoint": "/v1/messages",
              "method": "POST", "client_ip": "127.0.0.1",
              "model": "openrouter/stub-model"},
-            {"timestamp": 1795934900, "provider": "openrouter", "status": 200,
+            {"timestamp": 1700000000, "provider": "openrouter", "status": 200,
              "latency_ms": 2.0, "bytes": 100, "endpoint": "/health",
              "method": "GET", "client_ip": "127.0.0.1"},
         ],

@@ -18,11 +18,11 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/x/Projects/Sharing_atlas
-ExecStart=/home/x/Projects/Sharing_atlas/.venv/bin/python -m proxy.main
+WorkingDirectory=%h/Sharing_atlas
+ExecStart=%h/Sharing_atlas/.venv/bin/python -m proxy.main
 Restart=on-failure
 RestartSec=5
-EnvironmentFile=-/home/x/Projects/Sharing_atlas/.env
+EnvironmentFile=-%h/Sharing_atlas/.env
 
 # Feature flags that .env does not carry and the code defaults to OFF.
 # PER_REQUEST_PROVIDER_ENABLED / PER_REQUEST_MODEL_ENABLED gate the
@@ -37,11 +37,11 @@ Environment=ATLAS_PER_REQUEST_MODEL_ENABLED=1
 # the tree holding the key files must be writable — and the mode it creates
 # there is forced to 0600. Read-only here would make every boot fail with a
 # shuffle error.
-ReadWritePaths=/home/x/Projects/Sharing_atlas/data \
-               /home/x/Projects/Sharing_atlas/proxy/logs
+ReadWritePaths=%h/Sharing_atlas/data \
+               %h/Sharing_atlas/proxy/logs
 
-StandardOutput=append:/home/x/Projects/Sharing_atlas/data/dashboard.log
-StandardError=append:/home/x/Projects/Sharing_atlas/data/dashboard.log
+StandardOutput=append:%h/Sharing_atlas/data/dashboard.log
+StandardError=append:%h/Sharing_atlas/data/dashboard.log
 
 # User unit: default.target is the user-manager equivalent of boot. A
 # user service never reaches multi-user.target.
