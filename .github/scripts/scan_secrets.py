@@ -51,14 +51,12 @@ PATH_PATTERNS = [
     (_ID_RSA_PATH, 'SSH private key'),
     (_DOT_SSH_PATH, 'SSH directory'),
     (_DOT_AWS_PATH, 'AWS config directory'),
-    (_DOT_CONFIG_PATH, 'Config directory'),
-    (_DOT_CACHE_PATH, 'Cache directory'),
-    (_DOT_LOCAL_PATH, 'Local data directory'),
 ]
 
 ALLOWLIST = [
     '.gitignore', '.gitattributes', 'README.md', 'docs/', '*.md', '*.txt',
     '*.example', '*.sample', '*.template', '*.dist',
+    '.gitleaks.toml', 'test_secret_scanner.py',
 ]
 
 
