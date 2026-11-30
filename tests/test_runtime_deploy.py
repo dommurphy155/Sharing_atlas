@@ -206,11 +206,42 @@ class TestDeployUnits:
             lines.append(s.split("=", 1)[0] if "=" in s else s)
         return lines
 
-    def test_unit_paths_are_home_relative_examples(self):
+    def _directive_text(self, name: str, key: str) -> list[str]:
+        out = []
+        for line in (self.DEPLOY / name).read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s.startswith(f"{key}="):
+                out.append(s[len(key) + 1:])
+        return out
+
+    def test_unit_paths_are_home_relative_and_resolve(self):
+        """Home-relative (systemd's %h, no private absolute paths) AND real.
+
+        The first half only — a literal %h/Sharing_atlas — pinned the wrong
+        location: the repo is at ~/Projects/Sharing_atlas, so the unit pointed
+        at a directory that does not exist and every start failed with
+        203/EXEC. systemd-analyze caught it; the old string assertion did not,
+        because it was asserting the broken value.
+
+        So both halves are checked: %h-relative, and the resolved path exists.
+        """
+        import os
         for name in ("atlas-proxy.service", "atlas-dashboard.service"):
-            text = (self.DEPLOY / name).read_text(encoding="utf-8")
-            assert "WorkingDirectory=%h/Sharing_atlas" in text, name
-            assert "ExecStart=%h/Sharing_atlas/.venv/bin/python" in text, name
+            for key in ("WorkingDirectory", "ExecStart", "EnvironmentFile"):
+                for value in self._directive_text(name, key):
+                    if not value:
+                        continue
+                    clean = value.lstrip("-")  # systemd's optional-file prefix
+                    assert clean.startswith("%h/"), (
+                        f"{name}: {key} is not home-relative: {value}"
+                    )
+                    # %h is the user's home.
+                    resolved = clean.replace("%h", os.path.expanduser("~"), 1)
+                    target = resolved.split()[0]
+                    # ExecStart's first word is the binary; the rest are args.
+                    assert os.path.exists(target), (
+                        f"{name}: {key} resolves to a missing path: {resolved}"
+                    )
 
     def test_dashboard_unit_is_a_user_unit(self):
         text = (self.DEPLOY / "atlas-dashboard.service").read_text(encoding="utf-8")

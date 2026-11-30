@@ -268,20 +268,36 @@ def dashboard_unit_status() -> Dict[str, Any]:
 
 
 def unit_status(unit: str) -> Dict[str, Any]:
-    rc, out = _run(["systemctl", "show", unit,
-                    "--property=ActiveState,SubState,MainPID,ExecMainStartTimestamp",
-                    "--no-pager"])
-    fields = dict(
-        line.split("=", 1) for line in out.splitlines() if "=" in line
-    )
-    return {
-        "unit": unit,
-        "active": fields.get("ActiveState", "unknown") if rc == 0 else "unknown",
-        "sub": fields.get("SubState", ""),
-        "pid": int(fields.get("MainPID") or 0),
-        "since": fields.get("ExecMainStartTimestamp", ""),
-        "loaded": rc == 0,
-    }
+    """Read a unit's state, trying the USER scope as well as the system scope.
+
+    Both Atlas units are `systemctl --user` units. A plain `systemctl show`
+    looks in the system scope, finds nothing, and returns an empty dict — so
+    the "is the unit the live supervisor" branch below never fired and a
+    service that WAS under systemd was reported as an unmanaged bare process.
+    The user scope is tried first because that is where these units live; the
+    system scope is the fallback for a system-level install.
+    """
+    for scope in (["--user"], []):
+        rc, out = _run(["systemctl", *scope, "show", unit,
+                        "--property=ActiveState,SubState,MainPID,ExecMainStartTimestamp",
+                        "--no-pager"])
+        if rc == 0 and out.strip():
+            props = {}
+            for line in out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    props[k.strip()] = v.strip()
+            if props:
+                return {
+                    "unit": unit,
+                    "active": props.get("ActiveState", ""),
+                    "sub": props.get("SubState", ""),
+                    "pid": int(props.get("MainPID", 0) or 0),
+                    "since": props.get("ExecMainStartTimestamp", ""),
+                    "loaded": True,
+                }
+    return {"unit": unit, "active": "", "sub": "", "pid": 0, "since": "",
+            "loaded": False}
 
 
 def process_info(pid: int) -> Dict[str, Any]:
