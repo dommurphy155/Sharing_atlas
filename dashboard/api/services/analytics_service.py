@@ -20,7 +20,8 @@ def sample_now() -> Dict[str, Any]:
     """Take one sample from live sources and persist it."""
     live = proxy_client.live_summary()
     keys = live.get("keys", {})
-    detail = (proxy_client.key_health() or {}).get("keys", []) or []
+    # /health/keys has no top-level "keys" array — flatten providers first.
+    detail = proxy_client.all_key_details()
     lat = [d.get("last_latency_ms") for d in detail if d.get("last_latency_ms")]
     total_req = sum(d.get("total_requests", 0) for d in detail)
     total_err = sum(d.get("total_errors", 0) for d in detail)
@@ -99,14 +100,23 @@ def model_usage(limit: int = 20) -> List[Dict[str, Any]]:
 
 
 def key_utilisation(limit: int = 15) -> List[Dict[str, Any]]:
-    """Per-key request counts joined to live health, masked."""
-    live = {d["index"]: d for d in (proxy_client.key_health() or {}).get("keys", [])}
+    """Per-key request counts joined to live health, masked.
+
+    The proxy log's ``key_index`` is a POOL index of the provider that served
+    the request, and the dashboard shows the active provider — so the join
+    uses the active provider's per-key rows (every provider numbers its pool
+    from 0) and the pool-position masks, never a top-level ``keys`` array.
+    """
+    from .config_service import _proxy_config
+
+    provider = _proxy_config().PROVIDER
+    live = {d["index"]: d for d in proxy_client.provider_key_details(provider)}
     counts: Dict[int, int] = {}
     for r in log_service.TAIL.requests(limit=2000):
         ki = r.get("key_index")
         if ki is not None:
             counts[ki] = counts.get(ki, 0) + 1
-    masked = {k["index"]: k["masked"] for k in key_service.list_keys()}
+    masked = key_service.pool_position_masks()
     out = []
     for idx, n in sorted(counts.items(), key=lambda x: -x[1])[:limit]:
         d = live.get(idx, {})

@@ -164,3 +164,55 @@ def test_live_by_index_ignores_inactive_provider_pools() -> None:
         live = key_service._live_by_index()
     # nvidia's row has last_latency_ms 90.0; openrouter's position-0 row 42.0
     assert live[0]["last_latency_ms"] == 42.0
+
+
+# ---------------------------------------------------------------------------
+# provider-scoped helpers used by analytics and the Keypool page
+# ---------------------------------------------------------------------------
+
+def test_provider_key_details_returns_only_that_provider() -> None:
+    with patch.object(proxy_client, "key_health", return_value=KEY_HEALTH_SHAPE):
+        rows = proxy_client.provider_key_details("nvidia")
+    assert [r["index"] for r in rows] == [0]
+    assert rows[0]["last_latency_ms"] == 90.0
+
+
+def test_all_key_details_flattens_every_provider() -> None:
+    with patch.object(proxy_client, "key_health", return_value=KEY_HEALTH_SHAPE):
+        rows = proxy_client.all_key_details()
+    # 4 openrouter + 1 nvidia
+    assert len(rows) == 5
+
+
+def test_aggregate_key_summary_sums_fields() -> None:
+    with patch.object(proxy_client, "key_health", return_value=KEY_HEALTH_SHAPE):
+        agg = proxy_client.aggregate_key_summary()
+    assert agg == {"total": 5, "healthy": 4, "cooling": 1,
+                   "suspended": 0, "in_flight": 3}
+
+
+# ---------------------------------------------------------------------------
+# analytics key_utilisation — the Analytics page's per-key table
+# ---------------------------------------------------------------------------
+
+def test_key_utilisation_joins_pool_index_to_live_state() -> None:
+    """The proxy log's key_index is a pool index, and the pool index is the
+    position in the enabled-key sequence — a masked/file-line join showed the
+    wrong key whenever comments or a startup shuffle shifted the file."""
+    from api.services import analytics_service, log_service
+
+    log_rows = [
+        {"key_index": 0, "state": "done"},
+        {"key_index": 0, "state": "done"},
+        {"key_index": 1, "state": "failed"},
+        {"key_index": None, "state": "done"},
+    ]
+    with patch.object(proxy_client, "key_health", return_value=KEY_HEALTH_SHAPE), \
+         patch.object(log_service.TAIL, "requests", return_value=log_rows):
+        rows = analytics_service.key_utilisation(limit=10)
+    by_idx = {r["index"]: r for r in rows}
+    assert by_idx[0]["requests"] == 2
+    assert by_idx[1]["requests"] == 1
+    assert by_idx[1]["errors"] == 5          # live row, not a phantom 0
+    assert by_idx[1]["state"] == "COOLING"
+    assert by_idx[0]["masked"].startswith("sk-")  # pool-position mask, not "#0"

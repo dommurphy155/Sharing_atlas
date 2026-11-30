@@ -427,12 +427,14 @@ class ProxyCore:
         )
 
     def _wrap_stream_for_cache(
-        self, response: StreamingResponse, cache_key: str
+        self, response: StreamingResponse, cache_key: str,
+        model: Optional[str] = None,
     ) -> StreamingResponse:
         """Wrap a StreamingResponse so its frames are recorded in the cache.
 
         Falls through untouched on any error — the cache must never break
-        a live stream.
+        a live stream. *model* is the enforced upstream model, stored on the
+        entry so invalidate_model() can drop it by model later.
         """
         original_iter = response.body_iterator
         frames: list[bytes] = []
@@ -451,7 +453,7 @@ class ProxyCore:
                 raise
             else:
                 try:
-                    _stream_cache.put(cache_key, frames)
+                    _stream_cache.put(cache_key, frames, model=model)
                 except Exception as e:  # noqa: BLE001
                     log.debug("cache store failed (%s): %s", cache_key[:8], e)
 
@@ -593,7 +595,18 @@ class ProxyCore:
                         # (i.e. it was a miss) and the caller allows caching.
                         if cache and _stream_cache.enabled and isinstance(_parsed_body, dict):
                             ck = _stream_cache.key_for(_parsed_body, self.provider)
-                            return self._wrap_stream_for_cache(result, ck)
+                            # The enforced body — not the client's — decides
+                            # which model's frames land in the cache.
+                            _cached_model = None
+                            try:
+                                if body:
+                                    _parsed = loads(body)
+                                    if isinstance(_parsed, dict):
+                                        _cached_model = _parsed.get("model")
+                            except Exception:
+                                _cached_model = None
+                            return self._wrap_stream_for_cache(
+                                result, ck, model=_cached_model)
                         return result
                     # --- 400 repair-and-retry for streaming (pre-stream 400) ---
                     if result.status_code == 400:

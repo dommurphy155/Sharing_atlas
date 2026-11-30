@@ -11,7 +11,6 @@ import tempfile
 from pathlib import Path
 
 from .config_service import _proxy_config
-from ..config import REPO_ROOT
 
 
 def _key_file() -> Path:
@@ -19,12 +18,40 @@ def _key_file() -> Path:
 
 
 def _dead_file() -> Path:
+    """Dead-key file for the ACTIVE provider.
+
+    OpenRouter has no separate dead-key file (its ProviderConfig aliases the
+    key file), so callers must guard on the provider before writing here —
+    appending an OpenRouter key to its dead file would re-add the key.
+    """
     cfg = _proxy_config()
-    name = "nvidia" if cfg.PROVIDER == "nvidia" else "huggingface"
+    if cfg.PROVIDER == "nvidia":
+        return Path(cfg.NV_DEAD_KEYS_FILE)
+    return Path(cfg.HF_DEAD_KEYS_FILE)
+
+
+def _append_dead_key(key: str) -> bool:
+    """Append a retired key to the provider's dead-key file (owner-only).
+
+    Idempotent and best-effort: the key-file removal already happened, so a
+    failure here must not fail the request — it only means the value could
+    be re-imported later.
+    """
     try:
-        return Path(cfg.NV_DEAD_KEYS_FILE if name == "nvidia" else cfg.HF_DEAD_KEYS_FILE)
-    except Exception:
-        return REPO_ROOT / "data" / "dead_keys.txt"
+        p = _dead_file()
+        existing = ({ln.strip() for ln in
+                     p.read_text(encoding="utf-8").splitlines()}
+                    if p.exists() else set())
+        if key in existing:
+            return False
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(key + "\n")
+        os.chmod(str(p), 0o600)
+        return True
+    except OSError:
+        return False
 
 
 def mask(key: str) -> str:
@@ -82,6 +109,27 @@ def list_keys(masked: bool = True) -> list[dict]:
     return out
 
 
+def _enabled_positions() -> list[tuple[int, str]]:
+    """(line number, masked key) for the active provider's ENABLED keys, in
+    the order the proxy's pool loads them. That order IS the pool index:
+    ``load_keys`` skips blanks, ``#`` comments and foreign-prefix lines, and
+    deduplicates, so a pool index is never a raw file line number.
+    """
+    cfg = _proxy_config()
+    prefix = cfg.get_key_prefix()
+    out: list[tuple[int, str]] = []
+    for i, ln in enumerate(_read_lines()):
+        s = ln.strip()
+        if s.startswith(prefix):
+            out.append((i, mask(s)))
+    return out
+
+
+def pool_position_masks() -> dict[int, str]:
+    """Masked key per pool position (pool index → masked)."""
+    return {pos: masked for pos, (_line_no, masked) in enumerate(_enabled_positions())}
+
+
 def _live_by_index() -> dict:
     """Live per-key stats, keyed by the key's line number in the key file.
 
@@ -90,30 +138,18 @@ def _live_by_index() -> dict:
     previous read (``.get("keys", [])``) always returned ``{}`` and every row
     on the Keypool page showed UNKNOWN / 0 requests / no latency forever.
 
-    Two shape details the join has to respect:
-    - Only the ACTIVE provider's pool is listed on the page (``list_keys``
-      filters by the active prefix), and every provider numbers its own pool
-      from 0 — so restrict the lookup to the active provider instead of
-      flattening all providers into one index space.
-    - The pool's index is the position in the *enabled* key sequence
-      (``load_keys`` skips blanks, comments and foreign prefixes), not the raw
-      line number, so join on that sequence position.
+    Only the ACTIVE provider's pool is joined (each provider numbers its own
+    pool from 0), and the join runs on the enabled-key sequence position,
+    which is the pool index — not the raw line number.
     """
     try:
         from . import proxy_client
         cfg = _proxy_config()
-        health = proxy_client.key_health() or {}
-        provider = (health.get("providers") or {}).get(cfg.PROVIDER) or {}
-        live = provider.get("keys") or []
+        live = proxy_client.provider_key_details(cfg.PROVIDER)
         if not live:
             return {}
-        prefix = cfg.get_key_prefix()
-        enabled_lines = [
-            i for i, ln in enumerate(_read_lines())
-            if ln.strip().startswith(prefix)
-        ]
         out: dict[int, dict] = {}
-        for pos, line_no in enumerate(enabled_lines):
+        for pos, (line_no, _masked) in enumerate(_enabled_positions()):
             if pos < len(live):
                 out[line_no] = live[pos]
         return out
@@ -242,6 +278,12 @@ def remove_key(fingerprint_to_remove: str) -> bool:
         kept.append(ln)
     if removed_key is None:
         return False
+    # HF/NVIDIA retirement is two-sided, mirroring the proxy's own path
+    # (proxy/config.py retire_and_remove_hf_key): the value also lands in the
+    # provider's dead-key file, so a later re-import of the same key is
+    # filtered instead of silently revived. OpenRouter has no dead file.
+    if _proxy_config().PROVIDER in ("huggingface", "nvidia"):
+        _append_dead_key(removed_key)
     # Write to an owner-only temp file, then atomically replace (security: keep
     # credential material 0o600 throughout).
     p.parent.mkdir(parents=True, exist_ok=True)

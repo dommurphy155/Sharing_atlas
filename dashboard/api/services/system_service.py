@@ -439,10 +439,26 @@ def version_info() -> Dict[str, Any]:
 
 
 def check_updates() -> Dict[str, Any]:
-    rc, out = _run(["git", "-C", str(ATLAS_ROOT), "fetch", "--dry-run"], timeout=30)
-    behind = _run(["git", "-C", str(ATLAS_ROOT), "rev-list", "--count", "HEAD..@{u}"])
-    n = int(behind[1].strip() or 0) if behind[0] == 0 else 0
-    return {"available": n > 0, "behind": n, "detail": out if rc else "up to date"}
+    """Real update check: refresh remote-tracking refs, then count behind.
+
+    The previous implementation ran ``git fetch --dry-run``, which does NOT
+    update remote-tracking refs — so ``HEAD..@{u}`` could never advance and
+    the System page reported "up to date" forever, however many commits
+    landed upstream. A real (quiet, no-tag) fetch does update the refs; when
+    the remote is unreachable we say so instead of claiming "up to date".
+    """
+    fetch = _run(["git", "-C", str(ATLAS_ROOT), "fetch", "--quiet",
+                  "--no-tags"], timeout=30.0)
+    behind = _run(["git", "-C", str(ATLAS_ROOT), "rev-list", "--count",
+                   "HEAD..@{u}"])
+    raw = behind[1].strip()
+    n = int(raw) if behind[0] == 0 and raw.lstrip("-").isdigit() else 0
+    if fetch[0] != 0:
+        return {"available": n > 0, "behind": n,
+                "detail": f"fetch failed ({fetch[1][:120]}) — showing last "
+                          f"known state"}
+    return {"available": n > 0, "behind": n,
+            "detail": f"{n} commit(s) behind upstream" if n else "up to date"}
 
 
 def backup_config(label: str = "") -> Dict[str, Any]:

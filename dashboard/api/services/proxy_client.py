@@ -36,6 +36,42 @@ def root_info() -> dict | None:
     return _get("/")
 
 
+_SUMMARY_FIELDS = ("total", "healthy", "cooling", "suspended", "in_flight")
+
+
+def _aggregate_summary(providers: dict) -> dict:
+    """Sum the given /health/keys provider summaries field-by-field."""
+    out: dict = {}
+    for prov in providers.values():
+        summary = prov.get("summary") or {}
+        for field in _SUMMARY_FIELDS:
+            out[field] = out.get(field, 0) + summary.get(field, 0)
+    return out
+
+
+def aggregate_key_summary() -> dict:
+    """Pool totals across every provider, from /health/keys.
+
+    The endpoint nests per-provider summaries under ``providers.<name>.summary``
+    — there is no top-level ``summary`` — so any direct read of one silently
+    returns ``{}`` and every strip built on it reads 0.
+    """
+    return _aggregate_summary((key_health() or {}).get("providers") or {})
+
+
+def all_key_details() -> list[dict]:
+    """Every provider's per-key rows, flattened into one list."""
+    providers = (key_health() or {}).get("providers") or {}
+    return [d for p in providers.values() for d in p.get("keys", [])]
+
+
+def provider_key_details(provider: str) -> list[dict]:
+    """Per-key rows for ONE provider (each provider numbers its pool from 0,
+    so consumers that join on the pool index must pick the right provider)."""
+    providers = (key_health() or {}).get("providers") or {}
+    return list((providers.get(provider) or {}).get("keys", []))
+
+
 def live_summary() -> dict:
     """Aggregated status for the overview — never fabricates numbers.
 
@@ -46,20 +82,8 @@ def live_summary() -> dict:
     kh = key_health()
     root = root_info()
     reachable = h is not None
-    # /health/keys nests the per-provider summary under providers.<name>.summary
-    # — there is no top-level "summary" key. Reading one fell through to
-    # /health's keys dict, which carries total/healthy only, so cooling,
-    # suspended and in_flight read 0 on the Overview/Live strips even with a
-    # full pool. Aggregate every provider's summary instead.
     providers = (kh or {}).get("providers") or {}
-    if providers:
-        keys_summary = {}
-        for prov in providers.values():
-            summary = prov.get("summary") or {}
-            for field in ("total", "healthy", "cooling", "suspended", "in_flight"):
-                keys_summary[field] = keys_summary.get(field, 0) + summary.get(field, 0)
-    else:
-        keys_summary = (h or {}).get("keys") or {}
+    keys_summary = _aggregate_summary(providers) or (h or {}).get("keys") or {}
     return {
         "reachable": reachable,
         "proxy": {

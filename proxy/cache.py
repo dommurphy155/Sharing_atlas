@@ -115,15 +115,23 @@ class StreamCache:
             self._hits += 1
             return list(entry["frames"])
 
-    def put(self, key: str, frames: List[bytes]) -> None:
-        """Store *frames* under *key*, evicting the LRU entry when at cap."""
+    def put(self, key: str, frames: List[bytes],
+            model: Optional[str] = None) -> None:
+        """Store *frames* under *key*, evicting the LRU entry when at cap.
+
+        *model* (the model that actually produced the frames — the enforced
+        one, not the client-requested one) is recorded so ``invalidate_model``
+        can target it: a config, transform or default-model change must not
+        leave stale frames that replay an old shape for a live model.
+        """
         if not self.enabled:
             return
         now = time.monotonic()
         with self._lock:
             if key in self._store:
                 self._store.move_to_end(key)
-            self._store[key] = {"ts": now, "frames": list(frames)}
+            self._store[key] = {"ts": now, "frames": list(frames),
+                                "_model": model}
             while len(self._store) > self.max_entries:
                 self._store.popitem(last=False)
                 self._evictions += 1

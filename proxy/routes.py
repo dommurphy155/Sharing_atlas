@@ -8,7 +8,7 @@ import json
 
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Request, Response, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .config import (
@@ -821,6 +821,25 @@ async def admin_requests_clear(request: Request) -> Response:
     from . import inspector as _ins
     n = _ins.clear()
     return JSONResponse({"status": "ok", "cleared": n})
+
+
+@router.post("/admin/cache/invalidate")
+async def admin_cache_invalidate(request: Request, model: str = "") -> Response:
+    """Drop cached SSE frames (Feature #8) — the operator-facing half of
+    ``StreamCache.invalidate_model``, which previously had no caller and so
+    could never drop anything.
+
+    With ``model``: only that model's entries. Without: the whole cache.
+    Loopback-only and rate-limited like the other admin endpoints, because
+    the proxy data plane itself is unauthenticated.
+    """
+    _require_loopback(request)
+    _admin_rate_limit(request)
+    from .cache import cache as _c
+    model = model.strip()
+    n = _c.invalidate_model(model) if model else _c.clear()
+    return JSONResponse({"status": "ok", "invalidated": n,
+                         "model": model or None})
 
 
 @router.get("/admin/request-log")

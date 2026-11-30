@@ -27,11 +27,8 @@ def overview(request: Request) -> dict:
     rp = config_service.read_runtime_provider()
 
     # GET /health/keys nests per-key rows under providers.<name>.keys; there
-    # is no top-level "keys" array. Flatten across providers.
-    health = proxy_client.key_health() or {}
-    detail = [
-        k for p in health.get("providers", {}).values() for k in p.get("keys", [])
-    ]
+    # is no top-level "keys" array. proxy_client.all_key_details() flattens.
+    detail = proxy_client.all_key_details()
     latencies = [d.get("last_latency_ms") for d in detail if d.get("last_latency_ms")]
     avg_latency = round(sum(latencies) / len(latencies), 1) if latencies else None
 
