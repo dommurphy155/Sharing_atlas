@@ -7,7 +7,6 @@ import {
   Modal,
   PasswordField,
   Badge,
-  Toggle,
 } from "../components/ui";
 import { useToast } from "../components/Toast";
 
@@ -100,31 +99,6 @@ export default function Config() {
         sub="written to .env — applied on next proxy restart"
         style={{ marginBottom: 12 }}
       >
-        {/* Godmode toggle — FORCE_DEFAULT_MODEL */}
-        <div
-          style={{
-            padding: "12px 16px",
-            borderBottom: "1px solid var(--border)",
-            background: "var(--card)",
-            borderRadius: "8px 8px 0 0",
-            margin: "-16px -16px 12px",
-          }}
-        >
-          <Toggle
-            checked={d.resolved?.force_default_model === true}
-            onChange={(v) =>
-              setValues((prev) => ({ ...prev, FORCE_DEFAULT_MODEL: v ? "1" : "0" }))
-            }
-            label="Force Default Model (Godmode)"
-            sub={
-              d.resolved?.force_default_model
-                ? "ON — client model is ignored, provider default is forced"
-                : "OFF — client model passes through (recommended for Hermes)"
-            }
-            disabled={busy}
-          />
-        </div>
-
         <div className="grid grid-2">
           {env.items.map((it: any) => (
             <div className="field" key={it.key}>
