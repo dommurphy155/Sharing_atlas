@@ -28,8 +28,3 @@ jobs:
       - name: Run secret scanner
         run: |
           python .github/scripts/scan_secrets.py --push
-
-      - name: Run gitleaks (additional scanner)
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

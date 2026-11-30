@@ -6,12 +6,6 @@ title = "Sharing_atlas secret detection"
 [allowlist]
 description = "Allowlist for false positives"
 paths = [
-    "*.md",
-    "*.txt",
-    "*.example",
-    "*.sample",
-    "*.template",
-    "*.dist",
     "README*",
     "LICENSE*",
     "CHANGELOG*",
@@ -28,6 +22,12 @@ regexes = [
     "(?i)fix.*secret",
     "(?i)remove.*key",
     "(?i)rotate.*credential",
+    ".*\\.md$",
+    ".*\\.txt$",
+    ".*\\.example$",
+    ".*\\.sample$",
+    ".*\\.template$",
+    ".*\\.dist$",
 ]
 
 [[rules]]
