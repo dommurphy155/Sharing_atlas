@@ -51,6 +51,74 @@ class TestRequestLogIsPrivate:
         assert stat.S_IMODE(log.stat().st_mode) == 0o600
 
 
+class TestInspectorDbIsPrivate:
+    """requests.db holds request_body / response_body — whole prompts, system
+    messages, response text, and the Authorization header the proxy adds
+    upstream. sqlite3.connect() creates it with the process umask, so it came
+    up 0664 on this box: every API interaction, upstream bearer token included,
+    readable by any local user. The JSONL logger and the key writers already
+    tightened their files; this store of the same data chmod'd nothing."""
+
+    def test_fresh_db_is_owner_only(self, tmp_path):
+        from proxy import inspector as insp
+        with patch.object(insp, "DB_PATH", tmp_path / "requests.db"):
+            insp._init_db()
+            with insp._connect() as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS t (x TEXT)")
+        assert stat.S_IMODE((tmp_path / "requests.db").stat().st_mode) == 0o600
+
+    def test_existing_loose_db_is_retightened(self, tmp_path):
+        """WAL sidecars are re-created by later writers, so a one-off chmod at
+        creation is not enough — the mode must be forced on every connect."""
+        from proxy import inspector as insp
+        db = tmp_path / "requests.db"
+        db.write_text("not really sqlite")
+        os.chmod(db, 0o644)
+        with patch.object(insp, "DB_PATH", db):
+            with insp._connect():  # noqa: SIM117 — the chmod is the point
+                pass
+        assert stat.S_IMODE(db.stat().st_mode) == 0o600
+
+    def test_umask_cannot_loosen_it(self, tmp_path):
+        """The actual regression: 002 is this box's umask, and the DB is
+        created by sqlite, so the mode must be forced after connecting."""
+        from proxy import inspector as insp
+        old = os.umask(0o002)
+        try:
+            with patch.object(insp, "DB_PATH", tmp_path / "requests.db"):
+                insp._init_db()
+                with insp._connect():
+                    pass
+        finally:
+            os.umask(old)
+        assert stat.S_IMODE((tmp_path / "requests.db").stat().st_mode) == 0o600
+
+    def test_wal_sidecars_are_tightened_too(self, tmp_path):
+        """WAL mode leaves a -wal and a -shm next to the db, and they hold the
+        same request bodies. A WAL clean-checkpointed on close leaves nothing
+        behind, so the three tests above never observe them — which is why the
+        sidecar branch was untested until this one. A sidecar carries the same
+        rows as the db, so 0664 on one is the same leak as 0664 on the other.
+
+        Caught by mutation: dropping "-wal"/"-shm" from the loop went unnoticed
+        until this test existed.
+        """
+        from proxy import inspector as insp
+        db = tmp_path / "requests.db"
+        db.write_text("")
+        for suffix in ("-wal", "-shm"):
+            side = Path(str(db) + suffix)
+            side.write_text("")
+            os.chmod(side, 0o664)
+        with patch.object(insp, "DB_PATH", db):
+            insp._tighten_db_perms()
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(db) + suffix)
+            assert stat.S_IMODE(p.stat().st_mode) == 0o600, (
+                f"{p.name} is not owner-only — it holds the same rows"
+            )
+
+
 class TestKeyWritersArePrivate:
     """Samenvattend over de drie fixen in proxy/config.py."""
 

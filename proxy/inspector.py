@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
+import stat
 import threading
 import time
 from collections import deque
@@ -101,10 +103,38 @@ def _init_db() -> None:
             log.warning("inspector DB init failed (%s); ring buffer only", e)
 
 
+def _tighten_db_perms() -> None:
+    """Force 0600 on the DB and its SQLite sidecars.
+
+    requests.db stores ``request_body`` and ``response_body`` — complete
+    prompts, system messages and response text, plus the Authorization header
+    the proxy adds upstream. sqlite3.connect() creates the file with the
+    process umask, which is 002 on this box (0664), so the store came up
+    group- and world-readable: any local user could read every API
+    interaction, including the upstream bearer token.
+
+    The JSONL logger already chmods its own file (proxy/request_logger.py) and
+    the key files are tightened on write; this is the third store of the same
+    request data and it chmod'd nothing, which is why it fell through.
+
+    WAL mode makes SQLite create -wal and -shm alongside the db, so all three
+    are tightened on every connect rather than once at creation — a later
+    writer re-creating a sidecar would otherwise undo a one-off chmod.
+    """
+    for suffix in ("", "-wal", "-shm"):
+        path = Path(str(DB_PATH) + suffix)
+        try:
+            if path.exists():
+                os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError as e:
+            log.warning("could not tighten %s: %s", path, e)
+
+
 @contextmanager
 def _connect() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(str(DB_PATH), timeout=10, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    _tighten_db_perms()
     try:
         yield conn
     finally:
