@@ -87,6 +87,10 @@ docs/
 # rather than becoming documentation.
 audit/
 
+# Agent scratch state (Hermes plans and local working notes) — same rationale
+# as audit/ above: they describe decisions already in the git history.
+.hermes/
+
 # Host-specific deploy files — reference this machine's live nginx config,
 # real IPs and cert paths. Tracked templates use SERVER_HOST placeholders.
 dashboard/deploy/nginx-live.conf
