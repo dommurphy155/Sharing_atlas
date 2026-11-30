@@ -5,7 +5,7 @@ two env vars in the ``env`` block of the USER settings file
 (``~/.claude/settings.json``, or ``$CLAUDE_CONFIG_DIR/settings.json``):
 
     env.ANTHROPIC_BASE_URL   = http://127.0.0.1:8788
-    env.ANTHROPIC_AUTH_TOKEN = sk-or-v1-atlas-dummy-key
+    env.ANTHROPIC_AUTH_TOKEN = sk-or-...-key  # gitleaks:allow (placeholder)
 
 That is the entire change. ANTHROPIC_AUTH_TOKEN → Authorization: Bearer
 (verified: the Atlas proxy accepts Bearer and returns 200). Nothing else in
