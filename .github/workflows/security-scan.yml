@@ -11,6 +11,9 @@ jobs:
   secret-scan:
     name: Scan for secrets and private paths
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -26,9 +29,7 @@ jobs:
         run: |
           python .github/scripts/scan_secrets.py --push
 
-      - name: Run additional secret scanners
+      - name: Run gitleaks (additional scanner)
         uses: gitleaks/gitleaks-action@v2
-        with:
-          args: "--config=.gitleaks.toml"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
