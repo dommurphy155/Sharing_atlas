@@ -83,9 +83,40 @@ def list_keys(masked: bool = True) -> list[dict]:
 
 
 def _live_by_index() -> dict:
+    """Live per-key stats, keyed by the key's line number in the key file.
+
+    ``GET /health/keys`` nests the per-key rows under
+    ``providers.<name>.keys`` — there is no top-level ``keys`` array, so the
+    previous read (``.get("keys", [])``) always returned ``{}`` and every row
+    on the Keypool page showed UNKNOWN / 0 requests / no latency forever.
+
+    Two shape details the join has to respect:
+    - Only the ACTIVE provider's pool is listed on the page (``list_keys``
+      filters by the active prefix), and every provider numbers its own pool
+      from 0 — so restrict the lookup to the active provider instead of
+      flattening all providers into one index space.
+    - The pool's index is the position in the *enabled* key sequence
+      (``load_keys`` skips blanks, comments and foreign prefixes), not the raw
+      line number, so join on that sequence position.
+    """
     try:
         from . import proxy_client
-        return {d["index"]: d for d in (proxy_client.key_health() or {}).get("keys", [])}
+        cfg = _proxy_config()
+        health = proxy_client.key_health() or {}
+        provider = (health.get("providers") or {}).get(cfg.PROVIDER) or {}
+        live = provider.get("keys") or []
+        if not live:
+            return {}
+        prefix = cfg.get_key_prefix()
+        enabled_lines = [
+            i for i, ln in enumerate(_read_lines())
+            if ln.strip().startswith(prefix)
+        ]
+        out: dict[int, dict] = {}
+        for pos, line_no in enumerate(enabled_lines):
+            if pos < len(live):
+                out[line_no] = live[pos]
+        return out
     except Exception:  # noqa: BLE001
         return {}
 

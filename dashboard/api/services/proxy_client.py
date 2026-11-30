@@ -46,7 +46,20 @@ def live_summary() -> dict:
     kh = key_health()
     root = root_info()
     reachable = h is not None
-    keys_summary = (kh or {}).get("summary") or (h or {}).get("keys") or {}
+    # /health/keys nests the per-provider summary under providers.<name>.summary
+    # — there is no top-level "summary" key. Reading one fell through to
+    # /health's keys dict, which carries total/healthy only, so cooling,
+    # suspended and in_flight read 0 on the Overview/Live strips even with a
+    # full pool. Aggregate every provider's summary instead.
+    providers = (kh or {}).get("providers") or {}
+    if providers:
+        keys_summary = {}
+        for prov in providers.values():
+            summary = prov.get("summary") or {}
+            for field in ("total", "healthy", "cooling", "suspended", "in_flight"):
+                keys_summary[field] = keys_summary.get(field, 0) + summary.get(field, 0)
+    else:
+        keys_summary = (h or {}).get("keys") or {}
     return {
         "reachable": reachable,
         "proxy": {
