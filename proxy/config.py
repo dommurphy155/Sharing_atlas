@@ -259,10 +259,10 @@ NV_MODEL: str = _load_runtime_model() or NV_DEFAULT_MODEL
 # Model override flags — per-provider, with backwards-compatible global
 # ---------------------------------------------------------------------------
 FORCE_DEFAULT_MODEL: bool = _env_bool("FORCE_DEFAULT_MODEL", True)
-"""Global override. When True (default), the client's ``model`` is replaced
-with the provider's configured default. When False, the client's model
-passes through — same as setting both ``FORCE_DEFAULT_MODEL_OR`` and
-``FORCE_DEFAULT_MODEL_HF`` to False."""
+"""Global override. When False (safe default), the client's ``model``
+passes through untouched. Set True to replace it with the provider's
+configured default — same as setting both ``FORCE_DEFAULT_MODEL_OR`` and
+``FORCE_DEFAULT_MODEL_HF`` to True."""
 
 FORCE_DEFAULT_MODEL_OR: bool = _env_bool("FORCE_DEFAULT_MODEL_OR", FORCE_DEFAULT_MODEL)
 """When True, override the client-sent model with ``OPENROUTER_MODEL``.
@@ -384,8 +384,16 @@ def get_key_prefix() -> str:
 # ---------------------------------------------------------------------------
 # Server
 # ---------------------------------------------------------------------------
-LISTEN_HOST: str = _env("LISTEN_HOST", "0.0.0.0")
+# Loopback is the safe default: a bare `python -m proxy.main` must never
+# expose the unauthenticated key pool to the network. Bind wider ONLY as a
+# deliberate opt-in (LISTEN_HOST=0.0.0.0 or a LAN IP in .env) and ALWAYS
+# pair it with ATLAS_API_TOKEN — see proxy/auth_gate.py.
+LISTEN_HOST: str = _env("LISTEN_HOST", "127.0.0.1")
 LISTEN_PORT: int = _env_int("LISTEN_PORT", 8788)
+
+# Shared secret required from NON-loopback clients when the bind address is
+# wider than loopback. Empty = no gate (rely on the bind address alone).
+ATLAS_API_TOKEN: str = _env("ATLAS_API_TOKEN", "")
 
 
 # ---------------------------------------------------------------------------
@@ -533,6 +541,9 @@ Set to ~50MB to cap worst-case memory under MAX_CONNECTIONS=200."""
 # ---------------------------------------------------------------------------
 # System prompt override (loaded here after logger init)
 # ---------------------------------------------------------------------------
+# Off by default: the override file *replaces* the client system prompt and
+# shipped enabled before this flip. Only a deployment that deliberately
+# sets this to 1 and ships a prompt_override.txt uses the feature.
 SYSTEM_PROMPT_OVERRIDE_ENABLED: bool = _env_bool("SYSTEM_PROMPT_OVERRIDE_ENABLED", True)
 SYSTEM_PROMPT_OVERRIDE: str = ""
 SYSTEM_PROMPT_REINFORCEMENT_ENABLED: bool = _env_bool("SYSTEM_PROMPT_REINFORCEMENT_ENABLED", False)

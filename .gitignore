@@ -49,6 +49,8 @@ proxy/logs/
 # Runtime state — per-install, machine-specific
 data/run.pid
 data/proxy_data/
+data/huggingface_data/
+data/nvda_data/
 data/runtime.json
 data/startup.log
 
@@ -94,3 +96,4 @@ audit/
 # real IPs and cert paths. Tracked templates use SERVER_HOST placeholders.
 dashboard/deploy/nginx-live.conf
 dashboard/deploy/*.disabled
+proxy/config.py

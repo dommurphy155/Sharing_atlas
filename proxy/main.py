@@ -21,6 +21,7 @@ from .harness_routing import reload as _reload_harness_routing
 from .transforms import reload as _reload_transforms
 from .namespaces import reload_namespaces as _reload_namespaces, registry as _ns_registry
 from .config import (
+    ATLAS_API_TOKEN,
     CORS_ORIGINS,
     FALLBACK_KEY_FILE,
     KEY_FILE,
@@ -47,6 +48,7 @@ from .keypool import KeyPool, load_keys
 from .proxy import ProxyCore
 from .health import KeyProber
 from .request_logger import RequestLoggingMiddleware, shutdown_request_logger
+from .auth_gate import AuthGateMiddleware
 from . import prettylog as _prettylog
 
 # Cross-platform console encoding: configure streams before logging handlers attach.
@@ -213,6 +215,7 @@ async def lifespan(app: FastAPI):
     routes.probers = probers
 
     routes.proxies = proxies
+
     yield
 
     for prober in probers.values():
@@ -352,6 +355,12 @@ app.add_middleware(
 # sees every request, including the paths that never reach a handler (404s)
 # and early-return error responses. No-op unless REQUEST_LOG is set.
 app.add_middleware(RequestLoggingMiddleware)
+
+# Optional LAN auth gate (outermost — added last). No-op unless
+# ATLAS_API_TOKEN is set; when set, non-loopback clients must present it
+# (Authorization: Bearer / X-Atlas-Token / ?access_token=*** while
+# loopback clients (plugin, dashboard, CLI) stay token-free.
+app.add_middleware(AuthGateMiddleware, token=ATLAS_API_TOKEN)
 
 app.include_router(routes.router)
 
