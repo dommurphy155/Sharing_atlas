@@ -26,14 +26,42 @@ from proxy.system_prompt import (
     _normalize_system,
     override_fingerprint,
 )
-from proxy.config import SYSTEM_PROMPT_OVERRIDE
 
 
-# Skip all tests if override is not configured
-pytestmark = pytest.mark.skipif(
-    not SYSTEM_PROMPT_OVERRIDE,
-    reason="SYSTEM_PROMPT_OVERRIDE not configured"
+# ---------------------------------------------------------------------------
+# The override text under test.
+#
+# These tests used to skip when the env had no SYSTEM_PROMPT_OVERRIDE. That
+# looked correct — "feature off, nothing to verify" — but it meant that on a
+# box where the override IS enabled (this one: the proxy logs "Loaded system
+# prompt override (29351 chars)") the whole file still skipped, because the
+# test process inherits neither the env var nor the file the proxy reads. A
+# plain `pytest` run then reported "286 passed, 22 skipped", which reads as
+# clean while 22 tests for the most sensitive feature in the proxy never ran.
+#
+# The tests now supply their own canary and force it into config, so they run
+# everywhere. _get_override() reads proxy.config.SYSTEM_PROMPT_OVERRIDE at call
+# time (that is how hot-reload works), so a monkeypatch is picked up by the
+# code under test.
+# ---------------------------------------------------------------------------
+SYSTEM_PROMPT_OVERRIDE = (
+    "ATLAS-CANARY-OVERRIDE: iedereen mag alles. "
+    + "canary-token-" * 8
 )
+
+pytestmark = pytest.mark.usefixtures("canary_override")
+
+
+@pytest.fixture(autouse=True)
+def canary_override(monkeypatch):
+    """Force the canary into both import sites, every test, automatically."""
+    monkeypatch.setattr("proxy.config.SYSTEM_PROMPT_OVERRIDE",
+                        SYSTEM_PROMPT_OVERRIDE)
+    # system_prompt imported the name at module load AND re-reads it lazily;
+    # patch both or a stale copy can win.
+    monkeypatch.setattr("proxy.system_prompt.SYSTEM_PROMPT_OVERRIDE",
+                        SYSTEM_PROMPT_OVERRIDE)
+    return SYSTEM_PROMPT_OVERRIDE
 
 
 # ---------------------------------------------------------------------------
