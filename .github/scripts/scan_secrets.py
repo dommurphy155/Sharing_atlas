@@ -34,6 +34,34 @@ SECRET_PATTERNS = [
     (r'sk-or-v1-[a-zA-Z0-9]{32,}', 'OpenRouter API key'),
     (r'sk-ant-[a-zA-Z0-9_\-]{20,}', 'Anthropic API key'),
     (r'sk-[a-zA-Z0-9]{48,}', 'OpenAI API key'),
+    # OpenAI issue three prefixed shapes that all carry a hyphen and are
+    # therefore invisible to the class-only pattern above: sk-proj- (project
+    # key), sk-openai- and sk-svcacct- (service account). Each has its own
+    # unambiguous prefix, so there is no false-positive cost to naming them.
+    (r'sk-(?:proj|openai|svcacct)-[a-zA-Z0-9_\-]{16,}', 'OpenAI API key'),
+    # NVIDIA and HuggingFace keys have their own prefix and no sk- prefix, so
+    # nothing above would ever match them: Atlas loads exactly these two
+    # (proxy/keypool.py::_KEY_PREFIXES includes NV_KEY_PREFIX and HF_KEY_PREFIX).
+    # Without these lines a committed nvapi-/hf_ key relied entirely on the
+    # high-entropy heuristic, which needs 16 distinct characters — a plausible
+    # blocky or hand-crafted key slips straight past it.
+    (r'nvapi-[a-zA-Z0-9_\-]{20,}', 'NVIDIA API key'),
+    (r'hf_[a-zA-Z0-9]{20,}', 'HuggingFace API key'),
+    # Remaining LLM providers an Atlas-style install plausibly talks to. Each
+    # prefix is fixed and unambiguous, so a match is a key, not a coincidence.
+    (r'AIza[0-9A-Za-z_\-]{35}', 'Google/Gemini API key'),
+    (r'gsk_[a-zA-Z0-9]{20,}', 'Groq API key'),
+    (r'xai-[a-zA-Z0-9_\-]{20,}', 'xAI API key'),
+    (r'pplx-[a-zA-Z0-9_\-]{20,}', 'Perplexity API key'),
+    (r'ya29\.[0-9A-Za-z_\-]{20,}', 'Google OAuth access token'),
+    # Dev-tool credentials. This is a git repo with a shell CLI, so a leaked
+    # GitHub token or a Slack bot token is the other realistic accident — and
+    # neither has a generic "api_key="-style name that the first pattern would
+    # catch.
+    (r'gh[pousr]_[A-Za-z0-9]{20,}', 'GitHub token'),
+    (r'github_pat_[A-Za-z0-9_]{22,}', 'GitHub fine-grained token'),
+    (r'glpat-[A-Za-z0-9_\-]{20,}', 'GitLab token'),
+    (r'xox[baprs]-[A-Za-z0-9\-]{10,}', 'Slack token'),
     (r'(?i)(password|passwd|pwd)\s*[:=]\s*["\']?(?!\(|current\b|new\b|example\b|placeholder\b|changeme\b)[^\s"\']{8,}', 'Password'),
     (r'-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----', 'Private key'),
     (r'(?i)(postgres|mysql|mongodb|redis)://[^\s"\']+', 'Database URL'),

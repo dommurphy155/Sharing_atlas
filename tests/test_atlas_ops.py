@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 
-# Import will fail initially - that's expected for RED phase
-from tools import atlas_ops
+# Every test module in this suite puts the repo root on sys.path, because the
+# tests live in tests/ and the packages they import (proxy, dashboard, tools)
+# live at the repo root. Without this line `from tools import atlas_ops` raises
+# ModuleNotFoundError at COLLECTION time, which aborts the whole run — not one
+# failing test, every test in the suite.
+_REPO = str(Path(__file__).resolve().parents[1])
+if _REPO not in sys.path:
+    sys.path.insert(0, _REPO)
+
+from tools import atlas_ops  # noqa: E402
 
 
 def test_request_log_summary_aggregates_and_uses_nearest_rank_percentiles(tmp_path: Path):
