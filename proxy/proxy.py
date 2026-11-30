@@ -970,7 +970,12 @@ class ProxyCore:
                 and _is_agentic_harness_gate(status, data)
             ):
                 await self.pool.mark_error(key_idx, status)
-                await circuit_registry.record_failure(self.provider, status)
+                # circuit_registry is a local in forward()/iter_upstream_sse(),
+                # NOT in this method — referencing it here raised NameError on
+                # every upstream error in the streaming path, which surfaced as
+                # a 500 to the client and silently skipped the breaker record.
+                # Every other call site gets the registry via the accessor.
+                await get_circuit_registry().record_failure(self.provider, status)
             try:
                 error_text = data.decode("utf-8", errors="replace")
                 try:

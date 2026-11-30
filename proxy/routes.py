@@ -1072,6 +1072,18 @@ async def responses_api(request: Request) -> Response:
         if instructions:
             msgs.append({"role": "system", "content": instructions})
         raw_input = body.pop("input", []) or []
+        # `input` is polymorphic in the Responses API: a plain string is the
+        # most common form and means "one user message", but the loop below
+        # calls .get("type") on every item. Iterating a str yields characters,
+        # so a plain-string input raised AttributeError and 500'd the whole
+        # /v1/responses endpoint for the common case. Normalise here.
+        if isinstance(raw_input, str):
+            raw_input = [{"type": "message", "role": "user",
+                          "content": raw_input}]
+        elif isinstance(raw_input, dict):
+            raw_input = [raw_input]
+        elif not isinstance(raw_input, list):
+            raw_input = []
 
         # Codex's newer model families (gpt-6 / *-sol) declare their tool
         # catalogue inside an `additional_tools` input item using namespace
