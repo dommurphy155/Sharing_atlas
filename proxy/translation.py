@@ -1807,6 +1807,27 @@ def _apply_max_tokens_alias(body: Dict[str, Any], *, prefer_completion: bool = F
 # Public prepare functions
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Per-harness request rewriting (harness_config.json)
+# ---------------------------------------------------------------------------
+
+def _harness_passthrough_model(harness: Any) -> bool:
+    """True when the harness opted out of model forcing.
+
+    data/harness_config.json may carry ``"force_default": false`` per harness.
+    Together with the global FORCE_DEFAULT_MODEL=1 posture this lets one
+    harness (Hermes) keep its own model while every other client is still
+    forced to the provider default. Absent entry -> global flag wins.
+    Never raises; a broken config just disables the opt-out.
+    """
+    try:
+        from .harness_routing import get_route as _get_route
+        route = _get_route(getattr(harness, "name", "generic"))
+    except Exception:
+        return False
+    return route is not None and route.force_default is False
+
+
 def prepare_chat_body(
     body: Dict[str, Any],
     reasoning_mode: Optional[str] = None,
@@ -1835,7 +1856,14 @@ def prepare_chat_body(
     # Model resolution: per-provider force flag (default True) overrides every
     # request to the provider's default model. When False, the client's model
     # passes through if present (for multi-model setups).
-    if get_force_default_model() or not body.get("model"):
+    # Force only rewrites a model the CLIENT actually sent. A harness entry
+    # with "force_default": false (data/harness_config.json) opts that harness
+    # out of the forcing while the global FORCE_DEFAULT_MODEL=1 posture stays
+    # on for every other client. A missing client model always gets the
+    # provider default, so the opt-out can never strand a request without one.
+    if not body.get("model"):
+        body["model"] = get_default_model()
+    elif get_force_default_model() and not _harness_passthrough_model(harness):
         body["model"] = get_default_model()
 
     # ----- tools -----
@@ -1944,7 +1972,11 @@ def prepare_messages_body(
 
     # Same model resolution policy as prepare_chat_body: force to default
     # when per-provider flag is set or model is absent; otherwise pass through.
-    if get_force_default_model() or not body.get("model"):
+    # Same model-resolution policy as prepare_chat_body, including the
+    # per-harness "force_default": false opt-out (data/harness_config.json).
+    if not body.get("model"):
+        body["model"] = get_default_model()
+    elif get_force_default_model() and not _harness_passthrough_model(harness):
         body["model"] = get_default_model()
 
     # Capture parallel_tool_calls before we may strip it

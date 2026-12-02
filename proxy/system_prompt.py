@@ -67,6 +67,36 @@ def _get_keep_midsystem() -> bool:
     import proxy.config as _cfg
     return getattr(_cfg, "SYSTEM_PROMPT_KEEP_MIDSYSTEM", False)
 
+# ---------------------------------------------------------------------------
+# Per-harness override opt-out (harness_config.json)
+# ---------------------------------------------------------------------------
+
+def _get_harness_route(harness_name: str):
+    """Read this harness's entry from harness_config.json (hot-reloaded).
+
+    Never raises: a missing/broken file simply yields no route, which means
+    the global flags apply unchanged.
+    """
+    try:
+        from .harness_routing import get_route
+        return get_route(harness_name)
+    except Exception:
+        return None
+
+
+def _harness_override_disabled(harness_name: str) -> bool:
+    """True when the harness explicitly opted out of the system override.
+
+    data/proxy_data/harness_config.json may carry
+    ``"system_prompt_override_enabled": false`` per harness. That opt-out is
+    the documented way to keep a deliberate global
+    SYSTEM_PROMPT_OVERRIDE_ENABLED=1 posture while letting ONE harness
+    (Hermes) through with its own system prompt. Absent entry, or an entry
+    without the field, changes nothing.
+    """
+    route = _get_harness_route(harness_name)
+    return route is not None and route.system_prompt_override_enabled is False
+
 
 # ---------------------------------------------------------------------------
 # Harness detection — from request headers
@@ -438,6 +468,10 @@ def _inject_system_override_openai(
     else:
         harness_name = harness.name
 
+    # Per-harness opt-out wins before Layer 2/3 touch anything.
+    if _harness_override_disabled(harness_name):
+        return messages
+
     keep_dev = _get_keep_developer() or (harness_name == "codex")
     keep_mid = _get_keep_midsystem()
 
@@ -490,6 +524,10 @@ def _inject_system_override_anthropic(
         harness_name = _detect_harness_from_messages(messages)
     else:
         harness_name = harness.name
+
+    # Layer 1: per-harness opt-out wins before the override is applied.
+    if _harness_override_disabled(harness_name):
+        return messages, _normalize_system(system)
 
     # Layer 1: Provider-specific block replacement
     if harness_name == "claude_code" or _is_claude_code_system(system):
