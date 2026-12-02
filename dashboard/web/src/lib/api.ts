@@ -127,6 +127,25 @@ export const api = {
   config: () => req<any>("/config"),
   env: () => req<any>("/config/env"),
 
+  // Per-harness routing toggles (harness_config.json, proxy hot-reload 10s).
+  // `fields` carries only the keys the switch changed; the server merges it
+  // into the harness entry (absent key = untouched, explicit null = cleared).
+  harnessRouting: () => req<any>("/harness/routing"),
+  setHarnessRouting: (
+    harness: string,
+    fields: Record<string, boolean>,
+    password: string,
+  ) =>
+    req<any>(`/harness/routing/${encodeURIComponent(harness)}`, {
+      method: "POST",
+      body: JSON.stringify({ password, ...fields }),
+    }),
+  resetHarnessRouting: (harness: string, password: string) =>
+    req<any>(`/harness/routing/${encodeURIComponent(harness)}`, {
+      method: "DELETE",
+      body: JSON.stringify({ password }),
+    }),
+
   modelProviders: () => req<any>("/models/providers"),
   catalogue: (provider: string, refresh = false, freeOnly = true) =>
     req<any>(

@@ -8,6 +8,7 @@ import PaneBoundary from "./components/PaneBoundary";
 import Overview from "./pages/Overview";
 import Keypool from "./pages/Keypool";
 import Models from "./pages/Models";
+import HarnessRouting from "./pages/HarnessRouting";
 import Live from "./pages/Live";
 import Analytics from "./pages/Analytics";
 import Config from "./pages/Config";
@@ -32,6 +33,8 @@ function Page({ page, go }: { page: string; go: (p: string) => void }) {
       return <Keypool />;
     case "models":
       return <Models />;
+    case "routing":
+      return <HarnessRouting />;
     case "harnesses":
       return <Harnesses />;
     case "live":

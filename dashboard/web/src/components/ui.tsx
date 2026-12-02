@@ -293,6 +293,66 @@ export function fmt(n: number | null | undefined): string {
   return n.toLocaleString();
 }
 
+/** Toggle switch — accessible, keyboard-friendly, graphite/amber. */
+export function Toggle({
+  checked,
+  onChange,
+  disabled,
+  label,
+  sub,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean;
+  label?: string;
+  sub?: string;
+}) {
+  return (
+    <label className="toggle-wrap" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        disabled={disabled}
+        className={`toggle ${checked ? "on" : ""}`}
+        onClick={() => !disabled && onChange(!checked)}
+        style={{
+          width: 44,
+          height: 24,
+          borderRadius: 12,
+          border: "1px solid var(--border)",
+          background: checked ? "var(--accent)" : "var(--card)",
+          position: "relative",
+          transition: "background 150ms, border-color 150ms",
+          cursor: disabled ? "not-allowed" : "pointer",
+        }}
+      >
+        <span
+          className="toggle-thumb"
+          style={{
+            display: "block",
+            width: 18,
+            height: 18,
+            borderRadius: 9,
+            background: "var(--foreground)",
+            position: "absolute",
+            top: 2,
+            left: checked ? 22 : 2,
+            transition: "left 150ms",
+            boxShadow: "0 1px 3px rgba(0,0,0,0.3)",
+          }}
+        />
+      </button>
+      {label && (
+        <div style={{ display: "flex", flexDirection: "column" }}>
+          <span style={{ fontWeight: 500 }}>{label}</span>
+          {sub && <span style={{ fontSize: 11, color: "var(--text-3)" }}>{sub}</span>}
+        </div>
+      )}
+    </label>
+  );
+}
+
 /** Milliseconds → seconds, always. 1234 → "1.2s", 340 → "0.3s". */
 export function secs(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return "—";

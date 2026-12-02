@@ -12,9 +12,11 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request, HTTPException
 from pydantic import BaseModel
+from typing import Optional
 
 from ..deps import require_session, require_csrf, require_reauth_strict, client_ip, rate_limit
 from ..services import harness_service
+from ..services import harness_routing_service
 from .. import security
 
 router = APIRouter(prefix="/api", tags=["harness"])
@@ -91,3 +93,77 @@ def install_state(request: Request) -> dict:
     """Progress of the in-flight install (single-slot). Read-only."""
     require_session(request)
     return harness_service.install_state()
+
+
+# ---------------------------------------------------------------------------
+# Per-harness routing toggles (harness_config.json)
+#
+# The proxy hot-reloads this file every 10s, so a write takes effect WITHOUT
+# a proxy restart — the response returns the freshly-resolved state, which
+# the UI renders after the reload window rather than claiming it is instant.
+# ---------------------------------------------------------------------------
+
+
+@router.get("/harness/routing")
+def harness_routing_state(request: Request) -> dict:
+    """Per-harness entry state plus the live global flags. Read-only."""
+    require_session(request)
+    rate_limit(request, 60, window=60)
+    return harness_routing_service.get_state()
+
+
+class RoutingBody(BaseModel):
+    password: str
+    force_default: Optional[bool] = None
+    system_prompt_override_enabled: Optional[bool] = None
+
+
+@router.post("/harness/routing/{harness}")
+def harness_routing_update(harness: str, body: RoutingBody, request: Request) -> dict:
+    """Set/clear the per-harness toggles. Both fields null = full reset.
+
+    Step-up reauth like every other mutation: this rewrites routing for every
+    request of that harness, in a file the proxy picks up on its own.
+    """
+    require_session(request)
+    require_csrf(request)
+    rate_limit(request, 20, window=60)
+    if not require_reauth_strict(request, body.password):
+        raise HTTPException(403, "Reauthentication failed")
+    # Absent JSON key -> leave the field untouched; explicit null -> clear it.
+    # Pydantic tracks which keys were actually sent (model_fields_set), so
+    # "don't touch" and "wipe" stay distinguishable over the API.
+    sent = body.model_fields_set
+    try:
+        state = harness_routing_service.update(
+            harness,
+            force_default=(
+                body.force_default if "force_default" in sent
+                else harness_routing_service._UNSET
+            ),
+            system_prompt_override_enabled=(
+                body.system_prompt_override_enabled
+                if "system_prompt_override_enabled" in sent
+                else harness_routing_service._UNSET
+            ),
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    security.audit("harness_routing_updated", "", client_ip(request),
+                   f"{harness}: force_default={body.force_default} "
+                   f"override={body.system_prompt_override_enabled}")
+    return state
+
+
+@router.delete("/harness/routing/{harness}")
+def harness_routing_reset(harness: str, request: Request) -> dict:
+    """Drop the whole entry — the harness returns to the global flags."""
+    require_session(request)
+    require_csrf(request)
+    rate_limit(request, 20, window=60)
+    try:
+        state = harness_routing_service.reset(harness)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    security.audit("harness_routing_reset", "", client_ip(request), harness)
+    return state

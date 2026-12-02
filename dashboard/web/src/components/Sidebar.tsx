@@ -10,12 +10,14 @@ import {
   ShieldCheck,
   Plug,
   MessageSquare,
+  Sliders,
 } from "lucide-react";
 
 export const NAV = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "keypool", label: "Keypool", icon: KeyRound, section: "Manage" },
   { id: "models", label: "Models & Routing", icon: Boxes },
+  { id: "routing", label: "Harness Routing", icon: Sliders },
   { id: "harnesses", label: "Integrations", icon: Plug },
   { id: "config", label: "Configuration", icon: Settings },
   { id: "system", label: "System", icon: Server },
