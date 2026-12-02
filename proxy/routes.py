@@ -33,10 +33,31 @@ from .translation import (
     _cache_reasoning_mode,
 )
 from .system_prompt import detect_harness
+from .harness_routing import reload as reload_harness_routing, get_route as get_harness_route
 from .utils import dumps, loads, request_id, ws_request_id
 from . import prettylog as pl
 
 log = get_logger(__name__)
+
+
+def _apply_harness_route(body: Dict[str, Any], harness: Any) -> None:
+    """Apply per-harness routing settings to the request body in-place.
+
+    Reads data/harness_config.json (hot-reloaded by the main loop).
+    Only fields present in the entry are applied; everything else is untouched,
+    so harnesses absent from the config behave exactly as before.
+    """
+    try:
+        route = get_harness_route(getattr(harness, "name", "generic"))
+    except Exception:
+        return
+    if route is None:
+        return
+    if route.model and "model" in body:
+        body["model"] = route.model
+    if route.reasoning_mode:
+        _cache_reasoning_mode(body.get("model", "") or "default", route.reasoning_mode)
+
 
 router = APIRouter()
 
@@ -686,6 +707,7 @@ async def responses_api(request: Request) -> Response:
     original_custom_tools = _atlas_custom_tool_map(body.get("tools"))
 
     _harness = detect_harness(dict(request.headers))
+    _apply_harness_route(body, _harness)
     body = prepare_chat_body(body, harness=_harness)
     stream = bool(body.get("stream", False))
     payload = dumps(body)
@@ -1015,6 +1037,7 @@ async def chat_completions(request: Request) -> Response:
     # Keep a deep copy for the self-healing retry path below
     _original_body = loads(dumps(body))
     _harness = detect_harness(dict(request.headers))
+    _apply_harness_route(body, _harness)
     body = prepare_chat_body(body, harness=_harness)
     stream = bool(body.get("stream", False))
     payload = dumps(body)
@@ -1089,6 +1112,7 @@ async def messages(request: Request) -> Response:
     # Keep a deep copy for the self-healing retry path below
     _original_body = loads(dumps(body))
     _harness = detect_harness(dict(request.headers))
+    _apply_harness_route(body, _harness)
     body = prepare_messages_body(body, harness=_harness) if not provider_is_openai_compatible() else prepare_chat_body(body, harness=_harness)
     _is_messages_endpoint = not provider_is_openai_compatible()
     stream = bool(body.get("stream", False))

@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import routes
+from .harness_routing import reload as _reload_harness_routing
 from .config import (
     ATLAS_API_TOKEN,
     CORS_ORIGINS,
@@ -156,6 +157,7 @@ async def lifespan(app: FastAPI):
 
     # Start background key reloader
     reload_task = asyncio.create_task(_reload_keys_periodically(pool))
+    harness_route_task = asyncio.create_task(_reload_harness_routing_periodically())
 
     await core.start()
     routes.proxy = core
@@ -171,10 +173,23 @@ async def lifespan(app: FastAPI):
         get_force_default_model(),
     )
     yield
+    harness_route_task.cancel()
     reload_task.cancel()
     await core.stop()
     routes.proxy = None
     log.info("Shutdown complete")
+
+
+async def _reload_harness_routing_periodically() -> None:
+    """Hot-reload data/harness_config.json every 10 seconds."""
+    while True:
+        try:
+            await asyncio.sleep(10)
+            _reload_harness_routing()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.error("Error reloading harness routing: %s", e)
 
 
 async def _reload_keys_periodically(pool: KeyPool) -> None:
